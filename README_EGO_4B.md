@@ -89,7 +89,7 @@ cd /home/zdh/apriltag
 
 等待终端显示“完成”后再查看结果。**不需要再分别运行跟踪、恢复和渲染脚本。**
 
-`--device cuda` 加速主跟踪与离线恢复中的全图阈值、连通域和四边形查找。码字解码、边缘细化、局部鱼眼重检、OpenCV 光流、KB 多相机位姿拟合和视频生成仍在 CPU 上执行。保留原始分辨率的重叠分块检测用于减少小标签漏检，仍保留同 ID 的多个候选。当前 CUDA 后端支持 `tag36h11`；其他家族使用 `--device cpu`。
+`--device cuda` 加速主跟踪与离线恢复中的全图阈值、连通域和四边形查找。码字解码、边缘细化、局部鱼眼重检、OpenCV 光流、KB 多相机位姿拟合和视频生成仍在 CPU 上执行。保留原始分辨率的重叠分块检测用于减少小标签漏检，仍保留同 ID 的多个候选。当前 CUDA 后端支持 `tag36h11` 和 `tagStandard41h12`。其他家族使用 `--device cpu`。
 
 终端会明确显示后端，并持续输出相机帧进度、位姿求解和候选筛选进度；详细记录保存到 `processing.log`。CUDA 不可用时会报错，不会静默切回 CPU。未填写 `--device` 的旧命令仍使用 CPU。
 
@@ -114,6 +114,22 @@ outputs/EGO-4B_AZLCA610091_20261119_181247_30mm_ref0_cuda_no_filter/
 本例显式设置最多插值补 3 帧，且两端有效位姿间隔还须不超过 0.15 秒。插值是估计值，视频显示 `ESTIMATED`，数据标为 `interpolated`；长缺口保留为 `lost`。无法可靠标定的 ID 会被列出，不参与融合。
 
 CUDA 结果目录自动加 `_cuda`，保留之前的 CPU 结果；CPU 目录没有这个后缀。再次运行相同录制、尺寸、参考 ID、后端和滤波配置会更新同一目录。使用 `--output` 时以指定路径为准。
+
+## 20 mm 录像 185124（tagStandard41h12）
+
+这段录像的四个标签为 ID 0、1、2、3。四路鱼眼图像三角测量得到的检测边长中位数为 20.28 mm，命令采用 20 mm。实物复核时，量图中两个相邻检测角点之间的距离，外侧编码格和纸张白边不计入。[检测边长示意图](tag_family_examples/apriltag/tagStandard41h12/tagsize_id_0000.png)
+
+```bash
+/usr/bin/python3 scripts/run_ego_apriltag.py \
+  recordings/EGO-4B_AZLCA610091_20261120_185124 \
+  --family tagStandard41h12 --tag-ids 0 1 2 3 --tagsize 0.020 --reference 0 \
+  --device cuda --flow-max-frames 15 --no-filter \
+  --max-sync-us 1000 --max-reprojection 2.5 \
+  --alignment-max-translation 0.010 --alignment-max-rotation 10 \
+  --recovery on --max-gap-frames 3 --trail-seconds 1.5
+```
+
+如果本机装过旧版 CUDA 检测库，更新代码后运行一次 `bash scripts/setup_ego_cuda.sh`。这条命令使用常规重检和双向光流恢复。`--pattern-recovery` 仅适用于 `tag36h11`。
 
 ## 30 mm 录像 181120 的丢帧恢复命令
 

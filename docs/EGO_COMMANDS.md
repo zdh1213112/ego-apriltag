@@ -39,7 +39,7 @@ bash scripts/setup_ego_cuda.sh
 
 脚本按本机显卡架构编译，把固定版本的依赖与后端保存在 `build/ego_cuda/`，不安装 ROS、Docker 或更换 Python 环境。首次编译需要联网；这些构建产物不随 Git 分发。之后使用[完整命令](../README_EGO_4B.md#2-运行完整处理命令)中的 `--device cuda`；切换回 CPU 只需改为 `--device cpu`。主跟踪和离线恢复都会收到该参数。
 
-CUDA 加速全图阈值、连通域和四边形查找；码字解码、边缘细化、局部重检、光流、KB 位姿拟合和视频编码仍使用 CPU。仅支持 `tag36h11`。GPU 失效时明确报错，不自动回退。为保留 20 mm 小码的检出能力，使用原始分辨率的重叠分块检测；CUDA 与 CPU 结果可能有少量差异，仍需检查外参和预览。
+CUDA 加速全图阈值、连通域和四边形查找；码字解码、边缘细化、局部重检、光流、KB 位姿拟合和视频编码仍使用 CPU。支持 `tag36h11` 和 `tagStandard41h12`。更新旧版 CUDA 库时重新执行上面的编译脚本。GPU 失效时明确报错，不自动回退。为保留 20 mm 小码的检出能力，使用原始分辨率的重叠分块检测；CUDA 与 CPU 结果可能有少量差异，仍需检查外参和预览。
 
 GPU 来源为 [Team766/apriltags_cuda](https://github.com/Team766/apriltags_cuda)，码字解码使用其指定的 [cgpadwick/apriltag](https://github.com/cgpadwick/apriltag)；构建版本固定在 `scripts/ego_cuda/CMakeLists.txt`。本机四路各抽 12 帧，检测中位耗时约从每帧 40–48 ms 降到 21–24 ms；这是检测阶段速度，不代表完整流程提速相同倍数。
 

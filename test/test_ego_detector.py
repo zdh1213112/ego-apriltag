@@ -58,14 +58,19 @@ class DetectorTests(unittest.TestCase):
 class CudaIntegrationTests(unittest.TestCase):
     def test_rotations_duplicate_ids_and_canonical_corners(self):
         root = Path(__file__).resolve().parents[1]
+        for family in ("tag36h11", "tagStandard41h12"):
+            with self.subTest(family=family):
+                self.check_family(root, family)
+
+    def check_family(self, root, family):
         image = np.full((600, 960), 255, dtype=np.uint8)
         for tag_id, turns, x, y in ((0, 0, 50, 30), (2, 1, 420, 20), (2, 3, 620, 310), (1, 2, 100, 350)):
-            tag = cv2.imread(str(root / f"tag_family_examples/apriltag/tag36h11/id_{tag_id:04d}.png"), 0)
+            tag = cv2.imread(str(root / f"tag_family_examples/apriltag/{family}/id_{tag_id:04d}.png"), 0)
             self.assertIsNotNone(tag)
             tag = np.rot90(cv2.resize(tag, (160, 160), interpolation=cv2.INTER_NEAREST), turns)
             image[y:y + 160, x:x + 160] = tag
-        cpu = create_detector("tag36h11", "cpu").detect(image)
-        cuda = create_detector("tag36h11", "cuda").detect(image)
+        cpu = create_detector(family, "cpu").detect(image)
+        cuda = create_detector(family, "cuda").detect(image)
         for found in (cpu, cuda):
             self.assertEqual(sorted(row["id"] for row in found), [0, 1, 2, 2])
         for row in cpu:

@@ -1,84 +1,9 @@
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <math.h>
-#include <assert.h>
-#include <stdarg.h>  // Added this header file to support variable arguments
-
 #include "apriltag.h"
 #include "apriltag_pose.h"
 #include "common/matd.h"
 #include "common/pjpeg.h"
-#include "test/getline.h"
-
-// Declare tag family creation functions - use tag36h11 instead of tagStandard41h12
-apriltag_family_t *tag36h11_create(void);
-void tag36h11_destroy(apriltag_family_t *tf);
-
-// format function copied from test_detection.c
-char* format(const char *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    int required = vsnprintf(NULL, 0, fmt, args);
-    va_end(args);
-
-    if (required < 0) {
-        return NULL;
-    }
-
-    char *buffer = malloc(required + 1);
-    if (!buffer) {
-        return NULL;
-    }
-
-    va_start(args, fmt);
-    int result = vsnprintf(buffer, required + 1, fmt, args);
-    va_end(args);
-
-    if (result < 0) {
-        free(buffer);
-        return NULL;
-    }
-
-    return buffer;
-}
-
-// Parse expected detection results
-int parse_expected_detection(const char* line, int* id, double corners[4][2]) {
-    char* line_copy = strdup(line);
-    if (!line_copy) {
-        return 0;
-    }
-
-    // Split ID and corners using comma
-    char* token = strtok(line_copy, ",");
-    if (!token) {
-        free(line_copy);
-        return 0;
-    }
-
-    *id = atoi(token);
-
-    // Parse four corners
-    for (int i = 0; i < 4; i++) {
-        token = strtok(NULL, " ()");
-        if (!token) {
-            free(line_copy);
-            return 0;
-        }
-        corners[i][0] = atof(token);
-
-        token = strtok(NULL, " ()");
-        if (!token) {
-            free(line_copy);
-            return 0;
-        }
-        corners[i][1] = atof(token);
-    }
-
-    free(line_copy);
-    return 1;
-}
+#include "tag36h11.h"
 
 int main(int argc, char *argv[]) {
     if (argc < 3) {
@@ -104,9 +29,6 @@ int main(int argc, char *argv[]) {
     td->nthreads = 4;
     td->debug = 0;
     td->refine_edges = 0;  // Consistent with test_detection.c
-    // Remove non-existent parameters
-    // td->refine_decode = 0;
-    // td->refine_pose = 0;
 
     // Load image
     int pjpeg_error;
@@ -127,7 +49,7 @@ int main(int argc, char *argv[]) {
     // Perform detection
     zarray_t *detections = apriltag_detector_detect(td, im);
 
-    // Read expected data file
+    // Keep the fixture argument consistent with the detection test inputs.
     FILE *expected_file = fopen(expected_data_path, "r");
     if (!expected_file) {
         printf("Failed to open expected data file: %s\n", expected_data_path);

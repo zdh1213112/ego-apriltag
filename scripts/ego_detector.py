@@ -16,6 +16,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 CUDA_LIBRARY = ROOT / "build/ego_cuda/libego_apriltag_cuda.so"
+CUDA_FAMILIES = ("tag36h11", "tagStandard41h12")
 CUDA_CACHE = {"backend": "cuda", "version": 2, "quad_decimate": 2, "input_scale": 2,
               "tile_size": [1088, 728], "tile_overlap_min": 128,
               "gpu_revision": "65366174d5e735bf6d71e34328b2a064e16bffb4",
@@ -45,6 +46,9 @@ def load_cuda_library():
     lib.ego_cuda_probe.restype = ctypes.c_int
     lib.ego_cuda_create.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.ego_cuda_create.restype = ctypes.c_void_p
+    if hasattr(lib, "ego_cuda_create_family"):
+        lib.ego_cuda_create_family.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+        lib.ego_cuda_create_family.restype = ctypes.c_void_p
     array = np.ctypeslib.ndpointer
     lib.ego_cuda_detect.argtypes = [
         ctypes.c_void_p, array(np.uint8, flags="C_CONTIGUOUS"),
@@ -58,9 +62,17 @@ def load_cuda_library():
 
 class CudaDetector:
     def __init__(self, family):
-        if family != "tag36h11":
-            raise ValueError("当前 CUDA 后端仅支持 tag36h11；其他家族请显式使用 --device cpu")
+        if family not in CUDA_FAMILIES:
+            raise ValueError(f"CUDA 支持的家族为 {', '.join(CUDA_FAMILIES)}；其他家族请使用 --device cpu")
         self.lib = load_cuda_library()
+        if hasattr(self.lib, "ego_cuda_create_family"):
+            self.create = self.lib.ego_cuda_create_family
+            self.create_args = (family.encode("ascii"),)
+        elif family == "tag36h11":
+            self.create = self.lib.ego_cuda_create
+            self.create_args = ()
+        else:
+            raise RuntimeError(f"本地 CUDA 检测库尚不支持 {family}。请运行 bash scripts/setup_ego_cuda.sh 重新编译。")
         name = ctypes.create_string_buffer(256)
         if self.lib.ego_cuda_probe(name, len(name)):
             raise RuntimeError(f"CUDA 不可用：{self.error()}。请检查显卡驱动及运行环境的 GPU 访问权限。")
@@ -91,7 +103,7 @@ class CudaDetector:
         if self.shape != gray.shape:
             if self._release is not None:
                 self._release()
-            self.handle = self.lib.ego_cuda_create(gray.shape[1], gray.shape[0])
+            self.handle = self.create(gray.shape[1], gray.shape[0], *self.create_args)
             self.shape = None
             if not self.handle:
                 raise RuntimeError(f"CUDA 初始化失败：{self.error()}")

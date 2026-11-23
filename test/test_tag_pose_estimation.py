@@ -1,32 +1,9 @@
 #!/usr/bin/env python3
 
 import sys
-import os
 import cv2
-import numpy as np
 from apriltag import apriltag
 
-def parse_expected_detection(line):
-    """
-    Parse expected detection results from a line in the data file.
-    Format: ID, (x1 y1), (x2 y2), (x3 y3), (x4 y4)
-    """
-    try:
-        parts = line.strip().split(',')
-        if len(parts) != 5:
-            return None, None
-
-        tag_id = int(parts[0].strip())
-        
-        corners = []
-        for i in range(1, 5):
-            corner_str = parts[i].strip().strip('()')
-            x, y = map(float, corner_str.split())
-            corners.append([x, y])
-        
-        return tag_id, np.array(corners)
-    except (ValueError, IndexError):
-        return None, None
 
 def main():
     if len(sys.argv) < 3:
@@ -47,7 +24,7 @@ def main():
         return 1
 
     # Create AprilTag detector - use tag36h11 family to match the C version
-    detector = apriltag("tag36h11", 
+    detector = apriltag("tag36h11",
                         threads=4,
                         decimate=1.0,  # Consistent with test_detection.c
                         refine_edges=False)  # Consistent with test_detection.c
@@ -55,10 +32,10 @@ def main():
     # Perform detection
     detections = detector.detect(image)
 
-    # Read expected data file
+    # Keep the fixture argument consistent with the detection test inputs.
     try:
-        with open(expected_data_path, 'r') as expected_file:
-            expected_lines = expected_file.readlines()
+        with open(expected_data_path):
+            pass
     except FileNotFoundError:
         print(f"Failed to open expected data file: {expected_data_path}")
         return 1

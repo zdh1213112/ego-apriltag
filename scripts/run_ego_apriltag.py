@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -33,7 +32,7 @@ def show_progress(log_path, stopped):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="一条命令完成多码跟踪、码间标定、丢帧恢复和预览视频。")
     parser.add_argument("recording", type=Path, help="原始 EGOViewer 录制目录")
-    parser.add_argument("--tagsize", type=float, required=True, help="标签黑框边长，单位为米；20 mm 填 0.020")
+    parser.add_argument("--tagsize", type=float, required=True, help="相邻两个检测角点之间的实际边长，单位为米；20 mm 填 0.020")
     parser.add_argument("--reference", type=int, help="参考标签 ID；未指定时使用 --tag-ids 的第一个 ID")
     parser.add_argument("--tag-ids", type=int, nargs="+", required=True, help="明确指定要跟踪的 ID，例如 0 1 2 3")
     parser.add_argument("--family", required=True, help="明确指定标签家族，例如 tag36h11")
@@ -61,8 +60,11 @@ def parse_args(argv=None):
         parser.error("--patch-recovery 需要 --recovery on")
     if args.pattern_recovery and (args.family != "tag36h11" or args.recovery == "off"):
         parser.error("--pattern-recovery 需要 --family tag36h11 和 --recovery on")
-    if args.device == "cuda" and args.family != "tag36h11":
-        parser.error("当前 CUDA 后端仅支持 --family tag36h11；其他家族使用 --device cpu")
+    if args.device == "cuda":
+        from ego_detector import CUDA_FAMILIES
+
+        if args.family not in CUDA_FAMILIES:
+            parser.error(f"CUDA 支持的家族为 {', '.join(CUDA_FAMILIES)}；其他家族使用 --device cpu")
     if not math.isfinite(args.tagsize) or args.tagsize <= 0:
         parser.error("--tagsize 必须是正数，单位为米")
     if not math.isfinite(args.trail_seconds) or args.trail_seconds < 0:
