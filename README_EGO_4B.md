@@ -115,6 +115,24 @@ outputs/EGO-4B_AZLCA610091_20261119_181247_30mm_ref0_cuda_no_filter/
 
 CUDA 结果目录自动加 `_cuda`，保留之前的 CPU 结果；CPU 目录没有这个后缀。再次运行相同录制、尺寸、参考 ID、后端和滤波配置会更新同一目录。使用 `--output` 时以指定路径为准。
 
+## 同时跟踪左右夹爪
+
+每只夹爪贴四个相对固定的码，两边使用同一家族、同一检测边长。推荐左爪贴 ID 0、1、2、3，右爪贴 ID 4、5、6、7。这样即使只看到一枚码，也能确定它属于哪只夹爪。两边共用三个 ID 时，一旦区分左右的那枚码被挡住，剩下的码可能无法确定归属。
+
+录制时先让每只夹爪的参考码与本侧其他码有足够的清晰共视。每个列表的第一个 ID 是该夹爪的参考码。下面以 30 mm 的 `tag36h11` 为例，将录制路径和检测边长换成实测值。
+
+```bash
+/usr/bin/python3 scripts/run_ego_apriltag.py recordings/dual_gripper_recording \
+  --family tag36h11 --tagsize 0.030 --device cuda \
+  --left-tag-ids 0 1 2 3 --right-tag-ids 4 5 6 7 \
+  --recovery on --max-gap-frames 3 --trail-seconds 1.5 \
+  --output outputs/dual_grippers
+```
+
+主跟踪对每路原图只做一次全图检测，随后按 ID 分组，各自估计码间外参和位姿。恢复也按夹爪分别执行。最终结果位于 `outputs/dual_grippers/left/` 和 `outputs/dual_grippers/right/`，每侧各有 `global_poses.csv`、`global_poses.npz`、`tag_alignment.json` 和 `tracking_preview.mp4`。开启恢复时，恢复前的结果保存在 `tracking/left/` 和 `tracking/right/`。
+
+两侧位姿使用同一组 `cam_0` 时间戳，分别表示左、右参考码在 `cam_0` 下的位姿，平移单位为米。某侧的参考码无法定位或标定时，该侧输出 `lost`，另一侧继续跟踪。如果需要夹爪尖端或机器人 TCP 的位姿，还需要标定它到该侧参考码的固定变换。
+
 ## 20 mm 录像 185124（tagStandard41h12）
 
 这段录像的四个标签为 ID 0、1、2、3。四路鱼眼图像三角测量得到的检测边长中位数为 20.28 mm，命令采用 20 mm。实物复核时，量图中两个相邻检测角点之间的距离，外侧编码格和纸张白边不计入。[检测边长示意图](tag_family_examples/apriltag/tagStandard41h12/tagsize_id_0000.png)

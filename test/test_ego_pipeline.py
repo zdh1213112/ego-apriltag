@@ -1,6 +1,6 @@
 """Checks for the single-command user workflow and failure propagation."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -15,6 +15,45 @@ from run_ego_apriltag import main, parse_args
 
 
 class PipelineTests(unittest.TestCase):
+    def test_dual_grippers_share_detection_and_recover_separately(self):
+        with TemporaryDirectory() as temporary:
+            recording = Path(temporary) / "recording"
+            recording.mkdir()
+            (recording / "meta_test.json").write_text("{}")
+            output = Path(temporary) / "results"
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append(command[1:])
+                if Path(command[1]).name == "recover_ego_apriltag.py":
+                    side = Path(command[2]).name
+                    destination = output / side
+                    destination.mkdir()
+                    (destination / "summary.json").write_text(json.dumps({
+                        "frames": 10, "image_supported_frames": 10,
+                        "interpolated_frames": 0, "remaining_lost_frames": 0}))
+                    (destination / "tag_alignment.json").write_text("{}")
+
+            common = [str(recording), "--family", "tag36h11", "--tagsize", ".020", "--output", str(output)]
+            left = ["--left-tag-ids", "1", "0", "2", "3"]
+            right = ["--right-tag-ids", "5", "4", "6", "7"]
+            with patch("run_ego_apriltag.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                    patch("run_ego_apriltag.subprocess.run", side_effect=run), redirect_stdout(io.StringIO()):
+                main([*common, *left, *right])
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(Path(calls[0][0]).name, "track_ego_apriltag.py")
+            start = calls[0].index("--left-tag-ids")
+            self.assertEqual(calls[0][start:start + len(left + right)], left + right)
+            for index, side in ((1, "left"), (3, "right")):
+                self.assertEqual(Path(calls[index][0]).name, "recover_ego_apriltag.py")
+                self.assertEqual(calls[index][1:4], [str(output / "tracking" / side), "--output", str(output / side)])
+                self.assertEqual(Path(calls[index + 1][0]).name, "render_ego_recovery.py")
+                self.assertEqual(calls[index + 1][-1], str(output / side))
+            for invalid in (left, [*left, "--right-tag-ids", "0", "5"],
+                            [*left, *right, "--reference", "0"]):
+                with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parse_args([*common, *invalid])
+
     def test_cuda_default_output_preserves_cpu_results(self):
         with TemporaryDirectory() as temporary:
             recording = Path(temporary) / "recording"

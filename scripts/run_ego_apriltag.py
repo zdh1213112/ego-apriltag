@@ -11,6 +11,8 @@ import subprocess
 import sys
 import threading
 
+from ego_grippers import add_gripper_options, parse_gripper_groups
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -34,7 +36,9 @@ def parse_args(argv=None):
     parser.add_argument("recording", type=Path, help="原始 EGOViewer 录制目录")
     parser.add_argument("--tagsize", type=float, required=True, help="相邻两个检测角点之间的实际边长，单位为米；20 mm 填 0.020")
     parser.add_argument("--reference", type=int, help="参考标签 ID；未指定时使用 --tag-ids 的第一个 ID")
-    parser.add_argument("--tag-ids", type=int, nargs="+", required=True, help="明确指定要跟踪的 ID，例如 0 1 2 3")
+    tags = parser.add_mutually_exclusive_group(required=True)
+    tags.add_argument("--tag-ids", type=int, nargs="+", help="单刚体标签 ID，例如 0 1 2 3")
+    add_gripper_options(parser, tags)
     parser.add_argument("--family", required=True, help="明确指定标签家族，例如 tag36h11")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
                         help="全图检测后端；cuda 加速检测，光流与位姿拟合仍在 CPU 上执行")
@@ -56,6 +60,7 @@ def parse_args(argv=None):
     interpolation.add_argument("--max-gap-frames", type=int, default=3, help="恢复阶段最多插值补多少帧；0 不插值")
     interpolation.add_argument("--no-interpolation", action="store_true", help="等同 --max-gap-frames 0")
     args = parser.parse_args(argv)
+    args.grippers = parse_gripper_groups(parser, args)
     if args.patch_recovery and args.recovery == "off":
         parser.error("--patch-recovery 需要 --recovery on")
     if args.pattern_recovery and (args.family != "tag36h11" or args.recovery == "off"):
@@ -69,8 +74,6 @@ def parse_args(argv=None):
         parser.error("--tagsize 必须是正数，单位为米")
     if not math.isfinite(args.trail_seconds) or args.trail_seconds < 0:
         parser.error("--trail-seconds 必须是非负有限秒数")
-    if len(args.tag_ids) < 2 or len(set(args.tag_ids)) != len(args.tag_ids) or min(args.tag_ids) < 0:
-        parser.error("--tag-ids 需要至少两个不同的非负 ID；单码请使用 track_ego_apriltag.py")
     if min(args.max_frames, args.flow_max_frames, args.max_sync_us, args.max_gap_frames) < 0:
         parser.error("帧数和同步时间差不能为负数")
     if any(not math.isfinite(value) or value <= 0 for value in (
@@ -78,15 +81,23 @@ def parse_args(argv=None):
         parser.error("滤波频率和误差门限必须是有限正数")
     if args.no_interpolation:
         args.max_gap_frames = 0
-    args.reference = args.tag_ids[0] if args.reference is None else args.reference
-    if args.reference not in args.tag_ids:
-        parser.error("参考 ID 必须在跟踪的标签中")
-    args.tag_ids = [args.reference] + [tag_id for tag_id in args.tag_ids if tag_id != args.reference]
+    if args.grippers:
+        if args.reference is not None:
+            parser.error("双夹爪模式使用各自列表的第一个 ID 作为参考码")
+        reference_suffix = f"left{args.grippers['left'][0]}_right{args.grippers['right'][0]}"
+    else:
+        if len(args.tag_ids) < 2 or len(set(args.tag_ids)) != len(args.tag_ids) or min(args.tag_ids) < 0:
+            parser.error("--tag-ids 需要至少两个不同的非负 ID；单码请使用 track_ego_apriltag.py")
+        args.reference = args.tag_ids[0] if args.reference is None else args.reference
+        if args.reference not in args.tag_ids:
+            parser.error("参考 ID 必须在跟踪的标签中")
+        args.tag_ids = [args.reference] + [tag_id for tag_id in args.tag_ids if tag_id != args.reference]
+        reference_suffix = f"ref{args.reference}"
     args.recording = args.recording.resolve()
     if not args.recording.is_dir() or len(list(args.recording.glob("meta_*.json"))) != 1:
         parser.error("请传入包含一个 meta_*.json 的原始录制目录")
     args.output = (args.output or ROOT / "outputs" / (
-        f"{args.recording.name}_{args.tagsize * 1000:g}mm_ref{args.reference}"
+        f"{args.recording.name}_{args.tagsize * 1000:g}mm_{reference_suffix}"
         + ("_cuda" if args.device == "cuda" else "")
         + ("_patch" if args.patch_recovery else "")
         + ("_pattern" if args.pattern_recovery else "")
@@ -103,9 +114,13 @@ def main(argv=None):
     output = args.output
     recovery_enabled = args.recovery == "on"
     tracking = output / "tracking" if recovery_enabled else output
+    groups = tuple(args.grippers) if args.grippers else ("",)
+    tag_options = ([option for name, ids in args.grippers.items()
+                    for option in (f"--{name}-tag-ids", *map(str, ids))]
+                   if args.grippers else ["--tag-ids", *map(str, args.tag_ids)])
     track_command = [
         "track_ego_apriltag.py", str(args.recording), "--family", args.family, "--device", args.device,
-        "--tag-ids", *map(str, args.tag_ids), "--tagsize", str(args.tagsize),
+        *tag_options, "--tagsize", str(args.tagsize),
         "--max-frames", str(args.max_frames), "--flow-max-frames", str(args.flow_max_frames),
         "--cutoff", str(args.cutoff), "--max-reprojection", str(args.max_reprojection),
         "--max-sync-us", str(args.max_sync_us),
@@ -120,16 +135,19 @@ def main(argv=None):
         track_command.append("--no-filter")
     commands = [("跟踪标签并计算码间外参", track_command)]
     if recovery_enabled:
-        commands.extend([("恢复短暂丢帧", [
-            "recover_ego_apriltag.py", str(tracking), "--output", str(output),
-            "--max-gap-frames", str(args.max_gap_frames), "--cutoff", str(args.cutoff),
-            "--device", args.device,
-            *(["--no-filter"] if args.no_filter else []),
-            *(["--patch-recovery"] if args.patch_recovery else []),
-            *(["--pattern-recovery"] if args.pattern_recovery else []),
-            *(["--max-sync-us", str(args.max_sync_us)] if args.patch_recovery or args.pattern_recovery else []),
-            "--max-reprojection", str(args.max_reprojection)]),
-            ("生成预览视频", ["render_ego_recovery.py", "--trail-seconds", str(args.trail_seconds), str(output)])])
+        for name in groups:
+            prefix = {"left": "左爪", "right": "右爪", "": ""}[name]
+            commands.extend([(prefix + "恢复短暂丢帧", [
+                "recover_ego_apriltag.py", str(tracking / name), "--output", str(output / name),
+                "--max-gap-frames", str(args.max_gap_frames), "--cutoff", str(args.cutoff),
+                "--device", args.device,
+                *(["--no-filter"] if args.no_filter else []),
+                *(["--patch-recovery"] if args.patch_recovery else []),
+                *(["--pattern-recovery"] if args.pattern_recovery else []),
+                *(["--max-sync-us", str(args.max_sync_us)] if args.patch_recovery or args.pattern_recovery else []),
+                "--max-reprojection", str(args.max_reprojection)]),
+                (prefix + "生成预览视频", ["render_ego_recovery.py", "--trail-seconds",
+                                           str(args.trail_seconds), str(output / name)])])
     output.mkdir(parents=True, exist_ok=True)
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     (output / "run_settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
@@ -156,12 +174,21 @@ def main(argv=None):
         stopped.set()
         if progress is not None:
             progress.join()
+    for name in groups:
+        if name:
+            print("左爪" if name == "left" else "右爪")
+        print_result(output / name, recovery_enabled)
+
+
+def print_result(output, recovery_enabled):
     summary = json.loads((output / "summary.json").read_text())
     alignment = json.loads((output / "tag_alignment.json").read_text())
     visual = summary["image_supported_frames"] if recovery_enabled else summary["valid_frames"]
     interpolated = summary["interpolated_frames"] if recovery_enabled else 0
     lost = summary["remaining_lost_frames"] if recovery_enabled else summary["lost_frames"]
     print(f"完成：视觉有效 {visual}/{summary['frames']} 帧，插值 {interpolated} 帧，丢失 {lost} 帧。")
+    if alignment.get("reference_available") is False:
+        print(f"参考码 ID {alignment['reference_tag_id']} 未能定位或标定，整段位姿为 lost。")
     if alignment.get("unaligned_tag_ids"):
         print(f"未能标定的标签：{alignment['unaligned_tag_ids']}，未参与统一位姿。")
     print(f"视频：{output / 'tracking_preview.mp4'}")

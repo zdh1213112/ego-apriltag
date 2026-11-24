@@ -21,6 +21,7 @@ from scipy.spatial.transform import Rotation
 import yaml
 from ego_trails import ReferenceTrail
 from ego_detector import create_detector, detection_cache_settings
+from ego_grippers import add_gripper_options, parse_gripper_groups
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -913,15 +914,34 @@ def fuse_tag_results(tag_results, reference_id=None, cutoff=4., alignment=None):
     return results, alignment
 
 
-def resolve_rigid_candidates(candidate_frames, tag_results, cameras, args):
+def unavailable_rigid_reference(candidate_frames, alignment):
+    """Export an all-lost track when this body's reference frame is unavailable."""
+    reference_id = alignment["reference_tag_id"]
+    print(f"ID {reference_id}: reference unavailable; its gripper will be lost", flush=True)
+    alignment["reference_available"] = False
+    alignment["unobserved_tag_ids"] = [tag_id for tag_id, frames in candidate_frames.items()
+                                      if not any(frames)]
+    alignment["unaligned_tag_ids"] = sorted(set(candidate_frames) - {reference_id}
+                                            - set(alignment["unobserved_tag_ids"]))
+    count = sum(len(frame) for frames in candidate_frames.values() for frame in frames)
+    report = {"candidate_observations": count, "selected_observations": 0,
+              "rejected_observations": count, "unaligned_tag_ids": alignment["unaligned_tag_ids"]}
+    return {tag_id: [[] for _ in frames] for tag_id, frames in candidate_frames.items()}, alignment, report
+
+
+def resolve_rigid_candidates(candidate_frames, tag_results, cameras, args, *, allow_missing_reference=False):
     """Select physical tags using a calibrated layout, retaining duplicate IDs."""
     reference_id = next(iter(tag_results))
-    if not any(row["status"] == "measured" for row in tag_results[reference_id]):
+    reference_measured = any(row["status"] == "measured" for row in tag_results[reference_id])
+    if not reference_measured and not allow_missing_reference:
         raise ValueError(f"Cannot calibrate reference ID {reference_id}: "
                          "record clear common views or choose a visible reference first in --tag-ids")
     alignment = estimate_tag_alignment(tag_results, allow_partial=True,
                                        max_translation=args.alignment_max_translation,
                                        max_rotation_deg=args.alignment_max_rotation)
+    if not reference_measured:
+        return unavailable_rigid_reference(candidate_frames, alignment)
+    reference_alignment = alignment
     if len(alignment["T_reference_tag"]) == 1:
         # The requested reference can itself have a persistent background duplicate.
         # Bootstrap from a consistent target group, then express the result in the
@@ -968,6 +988,8 @@ def resolve_rigid_candidates(candidate_frames, tag_results, cameras, args):
                                 "support_frames", "translation_p95_mm", "rotation_p95_deg")}})
         print(f"ID {tag_id}: calibrated from {consensus['support_frames']} consistent candidate frames", flush=True)
     if str(reference_id) not in alignment["T_reference_tag"]:
+        if allow_missing_reference:
+            return unavailable_rigid_reference(candidate_frames, reference_alignment)
         raise ValueError(f"Cannot calibrate requested reference ID {reference_id}; "
                          "record common views or choose another reference first in --tag-ids")
     if alignment["reference_tag_id"] != reference_id:
@@ -1429,6 +1451,7 @@ def parse_args(argv=None):
     tags.add_argument("--tag-id", type=int, help="Track one ID (default: 0)")
     tags.add_argument("--tag-ids", type=int, nargs="+",
                       help="Track multiple rigid IDs; first ID is the reference, e.g. --tag-ids 1 0 2 3")
+    add_gripper_options(parser, tags)
     parser.add_argument("--output", type=Path, default=ROOT / "outputs/ego_multicam",
                         help="Directory for generated tracking results")
     parser.add_argument("--max-frames", type=int, default=0, help="0 processes the entire recording")
@@ -1446,6 +1469,7 @@ def parse_args(argv=None):
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--trail-seconds", type=float, default=0., help="Reference tag motion trail duration; 0 disables")
     args = parser.parse_args(argv)
+    args.grippers = parse_gripper_groups(parser, args)
     if args.tag_id is None:
         args.tag_id = 0
     if not np.isfinite(args.tagsize) or args.tagsize <= 0 or args.max_frames < 0:
@@ -1463,26 +1487,11 @@ def parse_args(argv=None):
     return args
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    if args.no_filter:
-        args.cutoff = None
-    tag_ids = args.tag_ids if args.tag_ids is not None else [args.tag_id]
-    try:
-        metadata, cameras, timestamps = load_recording(args.recording)
-    except (ValueError, OSError) as error:
-        raise SystemExit(f"error: {error}") from None
-    args.output.mkdir(parents=True, exist_ok=True)
-    outputs = {tag_id: args.output / f"tag_{tag_id}" if len(tag_ids) > 1 else args.output
-               for tag_id in tag_ids}
-    for output in outputs.values():
-        output.mkdir(parents=True, exist_ok=True)
+def track_group(args, outputs, metadata, cameras, timestamps, observations, candidates):
+    tag_ids = list(outputs)
     started = time.monotonic()
     if len(tag_ids) > 1:
         print(f"Reference ID {tag_ids[0]}; retaining duplicate candidates for rigid-layout selection", flush=True)
-    candidates = {}
-    observations = collect_tag_observations(args.recording, outputs, metadata, cameras, timestamps, args,
-                                           candidate_observations=candidates)
     limit = min(len(timestamps["cam_0"]), args.max_frames or len(timestamps["cam_0"]))
     frames, results, summaries = {}, {}, {}
     for tag_id in outputs:
@@ -1494,7 +1503,8 @@ def main(argv=None):
     if len(tag_ids) > 1:
         candidate_frames = {tag_id: associate_frames(candidates[tag_id], timestamps, args.max_sync_us, limit)
                             for tag_id in tag_ids}
-        frames, alignment, selection_report = resolve_rigid_candidates(candidate_frames, results, cameras, args)
+        frames, alignment, selection_report = resolve_rigid_candidates(
+            candidate_frames, results, cameras, args, allow_missing_reference=bool(args.grippers))
         for tag_id in tag_ids:
             tag_args = argparse.Namespace(**{**vars(args), "tag_id": tag_id})
             print(f"Solving selected target ID {tag_id}", flush=True)
@@ -1534,6 +1544,30 @@ def main(argv=None):
                                        "rms_median_px": summaries[tag_id]["reprojection_rms_px_median"]}
                           for tag_id in tag_ids}
     print(json.dumps(report, indent=2), flush=True)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.no_filter:
+        args.cutoff = None
+    try:
+        metadata, cameras, timestamps = load_recording(args.recording)
+    except (ValueError, OSError) as error:
+        raise SystemExit(f"error: {error}") from None
+    groups = args.grippers or {"": args.tag_ids if args.tag_ids is not None else [args.tag_id]}
+    outputs = {tag_id: args.output / name / f"tag_{tag_id}" if len(ids) > 1 else args.output
+               for name, ids in groups.items() for tag_id in ids}
+    for output in outputs.values():
+        output.mkdir(parents=True, exist_ok=True)
+    candidates = {}
+    observations = collect_tag_observations(args.recording, outputs, metadata, cameras, timestamps, args,
+                                           candidate_observations=candidates)
+    for name, ids in groups.items():
+        if name:
+            print(f"Solving {name} gripper: IDs {', '.join(map(str, ids))}", flush=True)
+        group_args = argparse.Namespace(**{**vars(args), "output": args.output / name})
+        track_group(group_args, {tag_id: outputs[tag_id] for tag_id in ids},
+                    metadata, cameras, timestamps, observations, candidates)
 
 
 if __name__ == "__main__":

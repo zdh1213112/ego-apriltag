@@ -179,6 +179,21 @@ class MultiTagDetectionTests(unittest.TestCase):
 
 
 class GlobalTrackingTests(unittest.TestCase):
+    def test_missing_gripper_reference_leaves_poses_lost(self):
+        tracks, _, _ = self.rigid_sequences()
+        for row in tracks[0]:
+            row["status"] = "lost"
+        candidates = {tag_id: [[row] if row["status"] == "measured" else [] for row in rows]
+                      for tag_id, rows in tracks.items()}
+        args = SimpleNamespace(alignment_max_translation=.01, alignment_max_rotation=10.)
+        selected, alignment, _ = resolve_rigid_candidates(
+            candidates, tracks, {}, args, allow_missing_reference=True)
+        self.assertFalse(alignment["reference_available"])
+        self.assertEqual(alignment["unaligned_tag_ids"], [1, 2])
+        self.assertTrue(all(not any(frames) for frames in selected.values()))
+        with self.assertRaisesRegex(ValueError, "Cannot calibrate reference ID 0"):
+            resolve_rigid_candidates(candidates, tracks, {}, args)
+
     def rigid_sequences(self):
         offsets = {
             0: np.eye(4),
