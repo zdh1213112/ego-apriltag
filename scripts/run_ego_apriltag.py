@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 
-from ego_grippers import add_gripper_options, parse_gripper_groups
+from ego_grippers import add_gripper_options, add_tagsize_options, parse_gripper_groups, parse_tagsizes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,7 +34,7 @@ def show_progress(log_path, stopped):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="一条命令完成多码跟踪、码间标定、丢帧恢复和预览视频。")
     parser.add_argument("recording", type=Path, help="原始 EGOViewer 录制目录")
-    parser.add_argument("--tagsize", type=float, required=True, help="相邻两个检测角点之间的实际边长，单位为米；20 mm 填 0.020")
+    add_tagsize_options(parser)
     parser.add_argument("--reference", type=int, help="参考标签 ID；未指定时使用 --tag-ids 的第一个 ID")
     tags = parser.add_mutually_exclusive_group(required=True)
     tags.add_argument("--tag-ids", type=int, nargs="+", help="单刚体标签 ID，例如 0 1 2 3")
@@ -61,6 +61,7 @@ def parse_args(argv=None):
     interpolation.add_argument("--no-interpolation", action="store_true", help="等同 --max-gap-frames 0")
     args = parser.parse_args(argv)
     args.grippers = parse_gripper_groups(parser, args)
+    args.tagsizes = parse_tagsizes(parser, args)
     if args.patch_recovery and args.recovery == "off":
         parser.error("--patch-recovery 需要 --recovery on")
     if args.pattern_recovery and (args.family != "tag36h11" or args.recovery == "off"):
@@ -70,8 +71,6 @@ def parse_args(argv=None):
 
         if args.family not in CUDA_FAMILIES:
             parser.error(f"CUDA 支持的家族为 {', '.join(CUDA_FAMILIES)}；其他家族使用 --device cpu")
-    if not math.isfinite(args.tagsize) or args.tagsize <= 0:
-        parser.error("--tagsize 必须是正数，单位为米")
     if not math.isfinite(args.trail_seconds) or args.trail_seconds < 0:
         parser.error("--trail-seconds 必须是非负有限秒数")
     if min(args.max_frames, args.flow_max_frames, args.max_sync_us, args.max_gap_frames) < 0:
@@ -84,7 +83,12 @@ def parse_args(argv=None):
     if args.grippers:
         if args.reference is not None:
             parser.error("双夹爪模式使用各自列表的第一个 ID 作为参考码")
-        reference_suffix = f"left{args.grippers['left'][0]}_right{args.grippers['right'][0]}"
+        left, right = args.tagsizes["left"], args.tagsizes["right"]
+        left_ref, right_ref = args.grippers["left"][0], args.grippers["right"][0]
+        if left == right:
+            output_suffix = f"{left * 1000:g}mm_left{left_ref}_right{right_ref}"
+        else:
+            output_suffix = f"left{left_ref}_{left * 1000:g}mm_right{right_ref}_{right * 1000:g}mm"
     else:
         if len(args.tag_ids) < 2 or len(set(args.tag_ids)) != len(args.tag_ids) or min(args.tag_ids) < 0:
             parser.error("--tag-ids 需要至少两个不同的非负 ID；单码请使用 track_ego_apriltag.py")
@@ -92,12 +96,12 @@ def parse_args(argv=None):
         if args.reference not in args.tag_ids:
             parser.error("参考 ID 必须在跟踪的标签中")
         args.tag_ids = [args.reference] + [tag_id for tag_id in args.tag_ids if tag_id != args.reference]
-        reference_suffix = f"ref{args.reference}"
+        output_suffix = f"{args.tagsize * 1000:g}mm_ref{args.reference}"
     args.recording = args.recording.resolve()
     if not args.recording.is_dir() or len(list(args.recording.glob("meta_*.json"))) != 1:
         parser.error("请传入包含一个 meta_*.json 的原始录制目录")
     args.output = (args.output or ROOT / "outputs" / (
-        f"{args.recording.name}_{args.tagsize * 1000:g}mm_{reference_suffix}"
+        f"{args.recording.name}_{output_suffix}"
         + ("_cuda" if args.device == "cuda" else "")
         + ("_patch" if args.patch_recovery else "")
         + ("_pattern" if args.pattern_recovery else "")
@@ -118,9 +122,11 @@ def main(argv=None):
     tag_options = ([option for name, ids in args.grippers.items()
                     for option in (f"--{name}-tag-ids", *map(str, ids))]
                    if args.grippers else ["--tag-ids", *map(str, args.tag_ids)])
+    size_options = (["--tagsize", str(args.tagsize)] if args.tagsize is not None else
+                    ["--left-tagsize", str(args.left_tagsize), "--right-tagsize", str(args.right_tagsize)])
     track_command = [
         "track_ego_apriltag.py", str(args.recording), "--family", args.family, "--device", args.device,
-        *tag_options, "--tagsize", str(args.tagsize),
+        *tag_options, *size_options,
         "--max-frames", str(args.max_frames), "--flow-max-frames", str(args.flow_max_frames),
         "--cutoff", str(args.cutoff), "--max-reprojection", str(args.max_reprojection),
         "--max-sync-us", str(args.max_sync_us),

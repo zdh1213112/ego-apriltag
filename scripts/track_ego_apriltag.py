@@ -21,7 +21,7 @@ from scipy.spatial.transform import Rotation
 import yaml
 from ego_trails import ReferenceTrail
 from ego_detector import create_detector, detection_cache_settings
-from ego_grippers import add_gripper_options, parse_gripper_groups
+from ego_grippers import add_gripper_options, add_tagsize_options, parse_gripper_groups, parse_tagsizes
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1443,7 +1443,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path,
                         help="Original EGOViewer recording directory containing meta_*.json")
-    parser.add_argument("--tagsize", type=float, required=True, help="Detection-square side in meters")
+    add_tagsize_options(parser)
     parser.add_argument("--family", default="tag36h11")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
                         help="Full-image detector; CUDA requires setup_ego_cuda.sh (poses remain on CPU)")
@@ -1470,10 +1470,11 @@ def parse_args(argv=None):
     parser.add_argument("--trail-seconds", type=float, default=0., help="Reference tag motion trail duration; 0 disables")
     args = parser.parse_args(argv)
     args.grippers = parse_gripper_groups(parser, args)
+    args.tagsizes = parse_tagsizes(parser, args)
     if args.tag_id is None:
         args.tag_id = 0
-    if not np.isfinite(args.tagsize) or args.tagsize <= 0 or args.max_frames < 0:
-        parser.error("tagsize must be positive and max-frames nonnegative")
+    if args.max_frames < 0:
+        parser.error("max-frames must be nonnegative")
     tag_ids = args.tag_ids if args.tag_ids is not None else [args.tag_id]
     if args.flow_max_frames < 0 or min(tag_ids) < 0 or args.max_sync_us < 0:
         parser.error("flow-max-frames, tag-id and max-sync-us must be nonnegative")
@@ -1565,7 +1566,8 @@ def main(argv=None):
     for name, ids in groups.items():
         if name:
             print(f"Solving {name} gripper: IDs {', '.join(map(str, ids))}", flush=True)
-        group_args = argparse.Namespace(**{**vars(args), "output": args.output / name})
+        group_args = argparse.Namespace(**{**vars(args), "output": args.output / name,
+                                          "tagsize": args.tagsizes[name]})
         track_group(group_args, {tag_id: outputs[tag_id] for tag_id in ids},
                     metadata, cameras, timestamps, observations, candidates)
 

@@ -1,5 +1,32 @@
 """Command-line ID groups for two independently moving grippers."""
 
+import math
+
+
+def add_tagsize_options(parser):
+    parser.add_argument("--tagsize", type=float, help="单刚体或双爪共用的检测边长，单位为米")
+    parser.add_argument("--left-tagsize", type=float, help="左爪检测边长，单位为米")
+    parser.add_argument("--right-tagsize", type=float, help="右爪检测边长，单位为米")
+
+
+def parse_tagsizes(parser, args):
+    separate = args.left_tagsize is not None or args.right_tagsize is not None
+    if separate:
+        if not args.grippers:
+            parser.error("--left-tagsize 和 --right-tagsize 仅用于双夹爪模式")
+        if args.tagsize is not None:
+            parser.error("请使用 --tagsize 或成对使用 --left-tagsize 和 --right-tagsize")
+        sizes = {"left": args.left_tagsize, "right": args.right_tagsize}
+        if None in sizes.values():
+            parser.error("分别指定尺寸时，--left-tagsize 和 --right-tagsize 必须同时填写")
+    else:
+        if args.tagsize is None:
+            parser.error("请填写 --tagsize，或在双夹爪模式下分别填写两侧尺寸")
+        sizes = dict.fromkeys(args.grippers or ("",), args.tagsize)
+    if any(not math.isfinite(size) or size <= 0 for size in sizes.values()):
+        parser.error("检测边长必须为正的有限数值，单位为米")
+    return sizes
+
 
 def add_gripper_options(parser, tags):
     tags.add_argument("--left-tag-ids", type=int, nargs="+",

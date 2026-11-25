@@ -34,16 +34,22 @@ class PipelineTests(unittest.TestCase):
                         "interpolated_frames": 0, "remaining_lost_frames": 0}))
                     (destination / "tag_alignment.json").write_text("{}")
 
-            common = [str(recording), "--family", "tag36h11", "--tagsize", ".020", "--output", str(output)]
+            common = [str(recording), "--family", "tag36h11", "--output", str(output)]
             left = ["--left-tag-ids", "1", "0", "2", "3"]
             right = ["--right-tag-ids", "5", "4", "6", "7"]
+            sizes = ["--left-tagsize", "0.03", "--right-tagsize", "0.02"]
             with patch("run_ego_apriltag.shutil.which", return_value="/usr/bin/ffmpeg"), \
                     patch("run_ego_apriltag.subprocess.run", side_effect=run), redirect_stdout(io.StringIO()):
-                main([*common, *left, *right])
+                main([*common, *left, *right, *sizes])
             self.assertEqual(len(calls), 5)
             self.assertEqual(Path(calls[0][0]).name, "track_ego_apriltag.py")
             start = calls[0].index("--left-tag-ids")
             self.assertEqual(calls[0][start:start + len(left + right)], left + right)
+            start = calls[0].index("--left-tagsize")
+            self.assertEqual(calls[0][start:start + len(sizes)], sizes)
+            self.assertNotIn("--tagsize", calls[0])
+            settings = json.loads((output / "run_settings.json").read_text())
+            self.assertEqual(settings["tagsizes"], {"left": .030, "right": .020})
             for index, side in ((1, "left"), (3, "right")):
                 self.assertEqual(Path(calls[index][0]).name, "recover_ego_apriltag.py")
                 self.assertEqual(calls[index][1:4], [str(output / "tracking" / side), "--output", str(output / side)])
@@ -52,7 +58,19 @@ class PipelineTests(unittest.TestCase):
             for invalid in (left, [*left, "--right-tag-ids", "0", "5"],
                             [*left, *right, "--reference", "0"]):
                 with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    parse_args([*common, *invalid])
+                    parse_args([*common, "--tagsize", ".020", *invalid])
+
+    def test_dual_default_output_distinguishes_different_tag_sizes(self):
+        with TemporaryDirectory() as temporary:
+            recording = Path(temporary) / "recording"
+            recording.mkdir()
+            (recording / "meta_test.json").write_text("{}")
+            common = [str(recording), "--family", "tag36h11", "--recovery", "off",
+                      "--left-tag-ids", "0", "1", "--right-tag-ids", "4", "5"]
+            equal = parse_args([*common, "--tagsize", ".020"])
+            different = parse_args([*common, "--left-tagsize", ".030", "--right-tagsize", ".020"])
+            self.assertEqual(equal.output.name, "recording_20mm_left0_right4")
+            self.assertEqual(different.output.name, "recording_left0_30mm_right4_20mm")
 
     def test_cuda_default_output_preserves_cpu_results(self):
         with TemporaryDirectory() as temporary:

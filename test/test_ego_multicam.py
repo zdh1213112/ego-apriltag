@@ -56,6 +56,17 @@ class RecordingTests(unittest.TestCase):
             with self.subTest(options=options), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args(base + options)
 
+    def test_tagsizes_require_a_shared_value_or_two_valid_gripper_values(self):
+        dual = ["recording", "--left-tag-ids", "0", "1", "--right-tag-ids", "4", "5"]
+        separate = ["--left-tagsize", "0.03", "--right-tagsize", "0.02"]
+        self.assertEqual(parse_args(dual + separate).tagsizes, {"left": .030, "right": .020})
+        self.assertEqual(parse_args(dual + ["--tagsize", ".02"]).tagsizes, {"left": .020, "right": .020})
+        for options in (dual, dual + separate[:2], dual + separate + ["--tagsize", ".02"],
+                        dual + separate[:3] + ["nan"], dual + separate[:3] + ["0"],
+                        ["recording", *separate]):
+            with self.subTest(options=options), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(options)
+
     def test_load_recording_accepts_single_and_multi_column_timestamps(self):
         expected = [1793091404379147, 1793091404412482]
         formats = {
