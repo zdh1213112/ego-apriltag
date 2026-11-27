@@ -79,8 +79,15 @@ class Camera:
 
 def load_recording(directory):
     directory = Path(directory)
+    if directory.is_file() and directory.suffix.lower() == ".mcap":
+        from ego_mcap import inspect_standalone_mcap, read_mcap_cameras
+
+        calibration, metadata, topics = inspect_standalone_mcap(directory, STREAMS)
+        cameras = load_cameras(calibration)
+        metadata, timestamps = read_mcap_cameras([directory], metadata, STREAMS, topics)
+        return metadata, cameras, timestamps
     if not directory.is_dir():
-        raise ValueError(f"Recording directory does not exist or is not a directory: {directory}")
+        raise ValueError(f"Recording path does not exist or is not a directory or supported MCAP: {directory}")
     metadata_paths = sorted(directory.glob("meta_*.json"))
     if not metadata_paths:
         raise ValueError(f"No meta_*.json found in {directory}. "
@@ -90,25 +97,7 @@ def load_recording(directory):
         raise ValueError(f"Multiple meta_*.json files found in {directory}; pass one recording directory")
     metadata = json.loads(metadata_paths[0].read_text())
     calibration_path = directory / metadata["files"]["calibration_camera"]
-    calibration = yaml.safe_load(calibration_path.read_text())
-    cameras = {}
-    for row in calibration["cameras"]:
-        if row["distortion_model"] != "KB":
-            raise ValueError("This tracker requires the recording's KB fisheye calibration")
-        intrinsic = row["intrinsics"]
-        K = np.array([[intrinsic["fx"], 0, intrinsic["cx"]],
-                      [0, intrinsic["fy"], intrinsic["cy"]], [0, 0, 1.]])
-        camera = Camera(
-            row["id"], K, np.array([row["distortion"][f"k{i}"] for i in range(1, 5)]),
-            np.array(row["extrinsics"]["rotation"], dtype=float),
-            np.array(row["extrinsics"]["translation"], dtype=float) * 1e-3,
-            row["image_width"], row["image_height"],
-        )
-        if not np.allclose(camera.R.T @ camera.R, np.eye(3), atol=1e-5):
-            raise ValueError(f"Invalid camera rotation: {camera.id}")
-        cameras[camera.id] = camera
-    if not np.allclose(cameras["cam_0"].R, np.eye(3)) or np.linalg.norm(cameras["cam_0"].t) > 1e-6:
-        raise ValueError("cam_0 must be the reference camera")
+    cameras = load_cameras(yaml.safe_load(calibration_path.read_text()))
     files = metadata["files"]
     missing_pts = [f"video_{stream}_pts" for stream in STREAMS.values() if f"video_{stream}_pts" not in files]
     if missing_pts:
@@ -126,6 +115,31 @@ def load_recording(directory):
         for camera_id, stream in STREAMS.items()
     }
     return metadata, cameras, timestamps
+
+
+def load_cameras(calibration):
+    cameras = {}
+    for row in calibration["cameras"]:
+        if row["distortion_model"] != "KB":
+            raise ValueError("This tracker requires the recording's KB fisheye calibration")
+        intrinsic = row["intrinsics"]
+        K = np.array([[intrinsic["fx"], 0, intrinsic["cx"]],
+                      [0, intrinsic["fy"], intrinsic["cy"]], [0, 0, 1.]])
+        camera = Camera(
+            row["id"], K, np.array([row["distortion"][f"k{i}"] for i in range(1, 5)]),
+            np.array(row["extrinsics"]["rotation"], dtype=float),
+            np.array(row["extrinsics"]["translation"], dtype=float) * 1e-3,
+            row["image_width"], row["image_height"],
+        )
+        if not np.allclose(camera.R.T @ camera.R, np.eye(3), atol=1e-5):
+            raise ValueError(f"Invalid camera rotation: {camera.id}")
+        cameras[camera.id] = camera
+    missing = STREAMS.keys() - cameras.keys()
+    if missing:
+        raise ValueError(f"Calibration lacks required cameras: {', '.join(sorted(missing))}")
+    if not np.allclose(cameras["cam_0"].R, np.eye(3)) or np.linalg.norm(cameras["cam_0"].t) > 1e-6:
+        raise ValueError("cam_0 must be the reference camera")
+    return cameras
 
 
 def object_points(size):
@@ -613,20 +627,54 @@ class AdaptiveFilter:
         return self.R.copy(), self.t.copy()
 
 
+def matched_frame_indices(reference_times, camera_times, max_sync_us):
+    """Map each reference timestamp to a camera frame index, or -1 if missing."""
+    if not len(camera_times):
+        return np.full(len(reference_times), -1, dtype=int)
+    insertion = np.searchsorted(camera_times, reference_times)
+    before = np.clip(insertion - 1, 0, len(camera_times) - 1)
+    after = np.clip(insertion, 0, len(camera_times) - 1)
+    delta_before = np.abs(camera_times[before] - reference_times)
+    delta_after = np.abs(camera_times[after] - reference_times)
+    nearest = np.where(delta_before <= delta_after, before, after)
+    return np.where(np.minimum(delta_before, delta_after) <= max_sync_us, nearest, -1)
+
+
+def read_matched_frames(capture, indices, camera_id):
+    """Read frames in reference order, preserving holes and avoiding redundant seeks."""
+    last, image = None, None
+    for frame in indices:
+        if frame < 0:
+            yield None
+            continue
+        if frame != last:
+            if (last is None or frame != last + 1) and not capture.set(cv2.CAP_PROP_POS_FRAMES, int(frame)):
+                raise RuntimeError(f"Cannot seek {camera_id} to frame {frame}")
+            ok, image = capture.read()
+            if not ok:
+                raise RuntimeError(f"Cannot decode {camera_id}/{frame}")
+            last = frame
+        yield image
+
+
 def associate_frames(observations, timestamps, max_sync_us, limit):
-    frames = []
-    for timestamp in timestamps["cam_0"][:limit]:
-        matched = []
-        for camera_id, camera_times in timestamps.items():
-            insertion = int(np.searchsorted(camera_times, timestamp))
-            choices = [j for j in (insertion - 1, insertion) if 0 <= j < len(camera_times)]
-            nearest = min(choices, key=lambda j: abs(int(camera_times[j]) - int(timestamp)))
-            if abs(int(camera_times[nearest]) - int(timestamp)) <= max_sync_us and nearest < len(observations[camera_id]):
-                observation = observations[camera_id][nearest]
+    reference_times = timestamps["cam_0"][:limit]
+    frames = [[] for _ in reference_times]
+    for camera_id, camera_times in timestamps.items():
+        camera_observations = observations[camera_id]
+        for frame, index in zip(frames, matched_frame_indices(reference_times, camera_times, max_sync_us)):
+            if 0 <= index < len(camera_observations):
+                observation = camera_observations[index]
                 if observation is not None:
-                    matched.extend(observation if isinstance(observation, list) else [observation])
-        frames.append(matched)
+                    frame.extend(observation if isinstance(observation, list) else [observation])
     return frames
+
+
+def missing_camera_frame(width, height, camera_id):
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    cv2.putText(image, f"{camera_id} | NO SYNCHRONIZED FRAME", (10, 23),
+                cv2.FONT_HERSHEY_SIMPLEX, .55, (240, 240, 240), 1, cv2.LINE_AA)
+    return image
 
 
 def solve_sequence(frames, timestamps, cameras, args):
@@ -1345,7 +1393,7 @@ def draw_tag_overlay(image, camera, observation, result, tag_id, axes):
                     .4, color, 1, cv2.LINE_AA)
 
 
-def render_tag_video(directory, output, metadata, cameras, tag_frames, tag_results, args):
+def render_tag_video(directory, output, metadata, cameras, tag_frames, tag_results, args, timestamps=None):
     tag_ids = list(tag_results)
     trail = None
     if getattr(args, "trail_seconds", 0.) > 0:
@@ -1358,8 +1406,11 @@ def render_tag_video(directory, output, metadata, cameras, tag_frames, tag_resul
     results = tag_results[tag_ids[0]]
     status = np.array([[row["status"] for row in tag_results[tag_id]] for tag_id in tag_ids]).T
     global_status, _ = aggregate_tag_status(status)
+    width = 640
+    height = round(width * cameras["cam_0"].height / cameras["cam_0"].width / 2) * 2
+    fps = 1e6 / float(np.median(np.diff(timestamps["cam_0"]))) if timestamps is not None and len(timestamps["cam_0"]) > 1 else 30.
     writer = cv2.VideoWriter(str(output / "tracking_preview.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
-                             30., (1280, 800))
+                             fps, (width * 2, height * 2))
     if not writer.isOpened():
         raise RuntimeError("Cannot open preview video writer")
     # Render streams separately to bound memory and H.264 decoder thread use.
@@ -1369,14 +1420,17 @@ def render_tag_video(directory, output, metadata, cameras, tag_frames, tag_resul
     for camera_id, stream in STREAMS.items():
         cap = cv2.VideoCapture(str(directory / metadata["files"][f"video_{stream}"]))
         camera_writer = cv2.VideoWriter(str(preview_directory / f"{camera_id}.mp4"),
-                                        cv2.VideoWriter_fourcc(*"mp4v"), 30., (640, 400))
+                                        cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
         if not camera_writer.isOpened():
             raise RuntimeError(f"Cannot open {camera_id} preview writer")
-        for index, result in enumerate(results):
-            ok, image = cap.read()
-            if not ok:
-                raise RuntimeError(f"Preview video ended early: {stream}")
-            image = cv2.resize(image, (640, 400), interpolation=cv2.INTER_AREA)
+        indices = (range(len(results)) if timestamps is None else
+                   matched_frame_indices(timestamps["cam_0"][:len(results)], timestamps[camera_id], args.max_sync_us))
+        for index, image in enumerate(read_matched_frames(cap, indices, camera_id)):
+            if image is None:
+                camera_writer.write(missing_camera_frame(width, height, camera_id))
+                continue
+            result = results[index]
+            image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
             if trail is not None:
                 trail.draw(image, cameras[camera_id], index)
             for tag_id in tag_ids:
@@ -1442,7 +1496,7 @@ def render_video(directory, output, metadata, cameras, frames, results, args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path,
-                        help="Original EGOViewer recording directory containing meta_*.json")
+                        help="EGOViewer recording directory or standalone Taccap .mcap with camera calibration")
     add_tagsize_options(parser)
     parser.add_argument("--family", default="tag36h11")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
@@ -1533,7 +1587,7 @@ def track_group(args, outputs, metadata, cameras, timestamps, observations, cand
         (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         plot_tag_results(args.output, results, global_results, alignment["reference_tag_id"])
     if not args.no_video:
-        render_tag_video(args.recording, args.output, metadata, cameras, frames, results, args)
+        render_tag_video(args.recording, args.output, metadata, cameras, frames, results, args, timestamps)
     report = {"frames": summary["frames"], "elapsed_s": round(time.monotonic() - started, 1),
               "output": str(args.output)}
     if len(tag_ids) == 1:

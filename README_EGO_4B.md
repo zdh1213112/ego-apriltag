@@ -12,7 +12,12 @@
 
 录制目录里应能找到 `meta_*.json`。命令要指向这一层，不能指向里面的 `part0001/`，也不能填之前生成的结果目录。
 
-支持四路 MP4 配时间戳 CSV，也支持 EGOViewer 录制的 H.264 MCAP。两种格式使用同一条命令。对于 MCAP，程序从每路相机消息读取原始时间戳，用 FFmpeg 临时封装视频供跟踪、恢复和预览使用。
+支持四路 MP4 配时间戳 CSV、EGOViewer 录制目录中的 H.264 MCAP，以及带内嵌标定的 Taccap 单文件 MCAP。对于 Taccap，直接把 `recordings/EP-1795759215419-0001.mcap` 这样的路径作为第一个参数。
+
+- `/camera/ego/camN/h264` 使用 `calibration_id` 对应附件 `calib_result_cam.yaml` 中各路相机的内参、畸变和外参。
+- `/camera/head/<位置>/video` 使用同一路 `/calibration` 话题的分辨率、内参和 KB 畸变。四路相机间外参来自附件 `calib_result_cam.yaml`。例如 `EP-1795759215419-0001` 的附件标定为 1920×1200，而视频和标定话题为中心裁剪后的 1600×1200。
+
+两种 MCAP 输入都使用消息里的原始采集时间戳。程序用 FFmpeg 临时封装四路 H.264 视频供跟踪、恢复和预览使用，以 `cam_0` 为时间基准。
 
 ```bash
 cd /home/zdh/apriltag

@@ -26,9 +26,35 @@ if(NOT ego_gpu_POPULATED)
 endif()
 FetchContent_MakeAvailable(ego_decode glog)
 find_package(CUDAToolkit REQUIRED)
+
+# The upstream detector can try to launch a zero-block kernel on an empty tile.
+# Apply the guard to a build-local copy so the fetched checkout stays untouched.
+set(gpu_source "${ego_gpu_SOURCE_DIR}/src/apriltag_gpu.cu")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gpu_source}")
+file(READ "${gpu_source}" gpu_source_code)
+function(return_if_empty counter sync_point)
+  string(FIND "${gpu_source_code}" "${sync_point}" offset)
+  if(offset EQUAL -1)
+    message(FATAL_ERROR "Cannot apply CUDA empty-work guard for ${counter} to the pinned detector")
+  endif()
+  string(REPLACE "${sync_point}" "${sync_point}
+    if (${counter} == 0) {
+      ReinitializeDetections();
+      return;
+    }" gpu_source_code "${gpu_source_code}")
+  set(gpu_source_code "${gpu_source_code}" PARENT_SCOPE)
+endfunction()
+return_if_empty(num_compressed_union_marker_pair_host "             union_marker_pair_device_.size());")
+return_if_empty(num_quads_host "    num_quads_device_.MemcpyTo(&num_quads_host);")
+return_if_empty(num_selected_blobs_host "    after_filter_.Synchronize();")
+return_if_empty(num_compressed_peaks_host "    after_peak_count_memcpy_.Synchronize();")
+return_if_empty(num_quad_peaked_quads_host "    after_filtered_peak_host_memcpy_.Synchronize();")
+set(patched_gpu_source "${CMAKE_CURRENT_BINARY_DIR}/apriltag_gpu.cu")
+file(CONFIGURE OUTPUT "${patched_gpu_source}" CONTENT "${gpu_source_code}" @ONLY)
+
 add_library(ego_apriltag_cuda SHARED
   bridge.cpp
-  ${ego_gpu_SOURCE_DIR}/src/apriltag_gpu.cu
+  ${patched_gpu_source}
   ${ego_gpu_SOURCE_DIR}/src/apriltag_detect.cu
   ${ego_gpu_SOURCE_DIR}/src/cuda_frc971.cu
   ${ego_gpu_SOURCE_DIR}/src/labeling_allegretti_2019_BKE.cu

@@ -16,6 +16,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from track_ego_apriltag import (
     AdaptiveFilter, STREAMS, export_global_results, load_recording, local_detection,
     fit_rigid_detections, flow_corners, matrix, object_points, plot_tag_results, project_pose,
+    matched_frame_indices, read_matched_frames,
 )
 
 
@@ -150,7 +151,7 @@ def main(argv=None):
     parser.add_argument("--max-reprojection", type=float, default=3., help="Maximum reprojection error, pixels")
     parser.add_argument("--patch-recovery", action="store_true", help="Track tag patches from nearby decoded anchors")
     parser.add_argument("--pattern-recovery", action="store_true", help="Read tag36h11 cells in at least two raw views")
-    parser.add_argument("--max-sync-us", type=int, default=1000, help="Maximum camera offset for patch and pattern recovery")
+    parser.add_argument("--max-sync-us", type=int, default=1000, help="Maximum camera offset for recovery")
     args = parser.parse_args(argv)
     if args.max_gap_frames < 0:
         parser.error("max-gap-frames must be nonnegative")
@@ -183,16 +184,16 @@ def main(argv=None):
     args.device = args.device or summary.get("detector_device", "cpu")
     detector = create_detector(summary["family"], args.device)
     detections = {index: [] for index in priors}
+    reference_times = timestamps["cam_0"][:len(results)]
     for camera_id, stream in STREAMS.items():
+        indices = matched_frame_indices(reference_times, timestamps[camera_id], args.max_sync_us)
         capture = cv2.VideoCapture(str(recording / metadata["files"][f"video_{stream}"]))
         try:
             for left, right in windows:
-                capture.set(cv2.CAP_PROP_POS_FRAMES, left)
                 gray_frames = {}
-                for index in range(left, right + 1):
-                    ok, image = capture.read()
-                    if not ok:
-                        raise RuntimeError(f"Cannot decode {camera_id}/{index}")
+                for index, image in enumerate(read_matched_frames(capture, indices[left:right + 1], camera_id), left):
+                    if image is None:
+                        continue
                     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                     gray_frames[index] = gray
                     raw = [row for row in detector.detect(gray) if row["id"] in points and row["margin"] >= 25]
@@ -223,6 +224,8 @@ def main(argv=None):
                         corners = np.array(seed["corners"])
                         stop = max(left - 1, anchor - 31) if direction < 0 else min(right + 1, anchor + 31)
                         for index in range(anchor + direction, stop, direction):
+                            if index not in gray_frames or indices[index] != indices[index - direction] + direction:
+                                break
                             tracked = flow_corners(gray_frames[index - direction], gray_frames[index], corners)
                             if tracked is None:
                                 break
@@ -290,7 +293,8 @@ def main(argv=None):
     report = {"original_results": str(args.results.resolve()), "frames": len(results), "windows": windows,
               "detector_device": args.device,
               "settings": {"max_gap_frames": args.max_gap_frames, "cutoff": args.cutoff,
-                           "no_filter": args.no_filter, "max_reprojection": args.max_reprojection},
+                           "no_filter": args.no_filter, "max_reprojection": args.max_reprojection,
+                           "max_sync_us": args.max_sync_us},
               "original_gaps": [{"first_frame": int(run[0]), "last_frame": int(run[-1]), "frames": len(run),
                                   "start_time_s": results[run[0]]["time_s"], "end_time_s": results[run[-1]]["time_s"]}
                                  for run in original_gaps],
@@ -307,11 +311,11 @@ def main(argv=None):
                               "Interpolation is an estimate, not a visual measurement; long and unbounded gaps remain lost.",
                               "Only windows near original tracking gaps and isolated single-ID spikes are re-detected."]}
     if args.patch_recovery:
-        report["settings"].update(patch_recovery=True, max_sync_us=args.max_sync_us)
+        report["settings"]["patch_recovery"] = True
         report["patch_flow_frames"] = patch_frames
         report["limitations"][-1] = "Patch tracking starts from nearby decoded tags and provides flow-only poses."
     if args.pattern_recovery:
-        report["settings"].update(pattern_recovery=True, max_sync_us=args.max_sync_us)
+        report["settings"]["pattern_recovery"] = True
         report["pattern_redetections"] = pattern_reads
     (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k not in ("diagnostics", "pattern_redetections")}, indent=2), flush=True)

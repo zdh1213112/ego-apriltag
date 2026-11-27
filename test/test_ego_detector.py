@@ -70,13 +70,18 @@ class CudaIntegrationTests(unittest.TestCase):
             tag = np.rot90(cv2.resize(tag, (160, 160), interpolation=cv2.INTER_NEAREST), turns)
             image[y:y + 160, x:x + 160] = tag
         cpu = create_detector(family, "cpu").detect(image)
-        cuda = create_detector(family, "cuda").detect(image)
+        cuda_detector = create_detector(family, "cuda")
+        cuda = cuda_detector.detect(image)
         for found in (cpu, cuda):
             self.assertEqual(sorted(row["id"] for row in found), [0, 1, 2, 2])
         for row in cpu:
             candidates = [other for other in cuda if other["id"] == row["id"]]
             match = min(candidates, key=lambda other: np.linalg.norm(other["center"] - row["center"]))
             np.testing.assert_allclose(row["lb-rb-rt-lt"], match["lb-rb-rt-lt"], atol=1.)
+        empty = np.full_like(image, 255)
+        empty[60:66, 120:126] = 0
+        self.assertEqual(cuda_detector.detect(empty), [])
+        self.assertEqual(sorted(row["id"] for row in cuda_detector.detect(image)), [0, 1, 2, 2])
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ def show_progress(log_path, stopped):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="一条命令完成多码跟踪、码间标定、丢帧恢复和预览视频。")
-    parser.add_argument("recording", type=Path, help="原始 EGOViewer 录制目录")
+    parser.add_argument("recording", type=Path, help="EGOViewer 录制目录或带内嵌标定的 Taccap .mcap 文件")
     add_tagsize_options(parser)
     parser.add_argument("--reference", type=int, help="参考标签 ID；未指定时使用 --tag-ids 的第一个 ID")
     tags = parser.add_mutually_exclusive_group(required=True)
@@ -98,10 +98,12 @@ def parse_args(argv=None):
         args.tag_ids = [args.reference] + [tag_id for tag_id in args.tag_ids if tag_id != args.reference]
         output_suffix = f"{args.tagsize * 1000:g}mm_ref{args.reference}"
     args.recording = args.recording.resolve()
-    if not args.recording.is_dir() or len(list(args.recording.glob("meta_*.json"))) != 1:
-        parser.error("请传入包含一个 meta_*.json 的原始录制目录")
+    standalone = args.recording.is_file() and args.recording.suffix.lower() == ".mcap"
+    if not standalone and (not args.recording.is_dir() or len(list(args.recording.glob("meta_*.json"))) != 1):
+        parser.error("请传入包含一个 meta_*.json 的原始录制目录，或带内嵌标定的 Taccap .mcap 文件")
+    recording_name = args.recording.stem if standalone else args.recording.name
     args.output = (args.output or ROOT / "outputs" / (
-        f"{args.recording.name}_{output_suffix}"
+        f"{recording_name}_{output_suffix}"
         + ("_cuda" if args.device == "cuda" else "")
         + ("_patch" if args.patch_recovery else "")
         + ("_pattern" if args.pattern_recovery else "")
@@ -150,7 +152,7 @@ def main(argv=None):
                 *(["--no-filter"] if args.no_filter else []),
                 *(["--patch-recovery"] if args.patch_recovery else []),
                 *(["--pattern-recovery"] if args.pattern_recovery else []),
-                *(["--max-sync-us", str(args.max_sync_us)] if args.patch_recovery or args.pattern_recovery else []),
+                "--max-sync-us", str(args.max_sync_us),
                 "--max-reprojection", str(args.max_reprojection)]),
                 (prefix + "生成预览视频", ["render_ego_recovery.py", "--trail-seconds",
                                            str(args.trail_seconds), str(output / name)])])

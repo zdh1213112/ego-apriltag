@@ -13,7 +13,10 @@ import subprocess
 import cv2
 import numpy as np
 
-from track_ego_apriltag import STREAMS, draw_tag_overlay, load_recording, object_points, project_pose
+from track_ego_apriltag import (
+    STREAMS, draw_tag_overlay, load_recording, matched_frame_indices, missing_camera_frame, object_points,
+    project_pose, read_matched_frames,
+)
 from ego_trails import ReferenceTrail
 
 
@@ -108,32 +111,31 @@ def render(results, width=960, trail_seconds=0., output=None):
     output.mkdir(parents=True, exist_ok=True)
     if trail is not None:
         trail.export(output / "reference_trail.csv")
-    output = results if output is None else Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    if trail is not None:
-        trail.export(output / "reference_trail.csv")
     (output / "render_settings.json").write_text(json.dumps({
         "results": str(results.resolve()), "reference_tag_id": alignment["reference_tag_id"],
         "trail_seconds": trail_seconds, "trail_coordinate_frame": "cam_0", "trail_pose": "raw",
         "estimated_trail_color": "orange", "visual_trail_color": "cyan",
     }, indent=2) + "\n")
-    fps = 1e6 / float(np.median(np.diff(timestamps["cam_0"])))
+    reference_times = timestamps["cam_0"][:len(rows)]
+    max_sync_us = report.get("settings", {}).get("max_sync_us", 1000)
+    fps = 1e6 / float(np.median(np.diff(timestamps["cam_0"]))) if len(timestamps["cam_0"]) > 1 else 30.
     height = round(width * cameras["cam_0"].height / cameras["cam_0"].width / 2) * 2
     previews = output / "camera_previews"
     previews.mkdir(exist_ok=True)
     samples = {0, len(rows) - 1} | {index for index, row in enumerate(rows) if row["status"] == "interpolated"}
     for camera_id, stream in STREAMS.items():
+        indices = matched_frame_indices(reference_times, timestamps[camera_id], max_sync_us)
         capture = cv2.VideoCapture(str(recording / metadata["files"][f"video_{stream}"]))
         try:
             with h264_writer(previews / f"{camera_id}.mp4", width, height, fps) as sink:
-                for index, row in enumerate(rows):
-                    ok, image = capture.read()
-                    if not ok:
-                        raise RuntimeError(f"Recording ended early: {camera_id}/{index}")
+                for index, image in enumerate(read_matched_frames(capture, indices, camera_id)):
+                    if image is None:
+                        sink.write(missing_camera_frame(width, height, camera_id).tobytes())
+                        continue
                     image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
                     if trail is not None:
                         trail.draw(image, cameras[camera_id], index)
-                    image = draw_recovered_frame(image, cameras[camera_id], row, poses[index],
+                    image = draw_recovered_frame(image, cameras[camera_id], rows[index], poses[index],
                                                   transforms, summary["tagsize_m"])
                     sink.write(image.tobytes())
         finally:
