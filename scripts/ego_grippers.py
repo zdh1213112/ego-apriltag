@@ -30,13 +30,18 @@ def parse_tagsizes(parser, args):
 
 def add_gripper_options(parser, tags):
     tags.add_argument("--left-tag-ids", type=int, nargs="+",
-                      help="左爪标签 ID，第一个 ID 为左爪参考码")
+                      help="左爪标签 ID")
     parser.add_argument("--right-tag-ids", type=int, nargs="+",
-                        help="右爪标签 ID，第一个 ID 为右爪参考码")
+                        help="右爪标签 ID")
+    for side, label in (("left", "左爪"), ("right", "右爪")):
+        parser.add_argument(f"--{side}-reference", type=int,
+                            help=f"{label}参考码 ID，默认使用该侧列表的第一个 ID")
 
 
 def parse_gripper_groups(parser, args):
     if args.left_tag_ids is None and args.right_tag_ids is None:
+        if args.left_reference is not None or args.right_reference is not None:
+            parser.error("--left-reference 和 --right-reference 仅用于双夹爪模式")
         return {}
     if args.left_tag_ids is None or args.right_tag_ids is None:
         parser.error("双夹爪模式需要同时指定 --left-tag-ids 和 --right-tag-ids")
@@ -46,4 +51,12 @@ def parse_gripper_groups(parser, args):
             parser.error("每只夹爪至少需要两个不同的非负 ID")
     if set(groups["left"]).intersection(groups["right"]):
         parser.error("左右夹爪的标签 ID 必须互不重复")
+    for side, ids in groups.items():
+        reference = getattr(args, f"{side}_reference")
+        if reference is None:
+            reference = ids[0]
+        if reference not in ids:
+            parser.error(f"--{side}-reference 必须属于 --{side}-tag-ids")
+        setattr(args, f"{side}_reference", reference)
+        groups[side] = [reference, *(tag_id for tag_id in ids if tag_id != reference)]
     return groups

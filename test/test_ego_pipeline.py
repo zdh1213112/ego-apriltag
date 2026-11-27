@@ -35,28 +35,33 @@ class PipelineTests(unittest.TestCase):
                     (destination / "tag_alignment.json").write_text("{}")
 
             common = [str(recording), "--family", "tag36h11", "--output", str(output)]
-            left = ["--left-tag-ids", "1", "0", "2", "3"]
-            right = ["--right-tag-ids", "5", "4", "6", "7"]
+            left = ["--left-tag-ids", "0", "1", "2", "3"]
+            right = ["--right-tag-ids", "4", "5", "6", "7"]
+            references = ["--left-reference", "1", "--right-reference", "6"]
             sizes = ["--left-tagsize", "0.03", "--right-tagsize", "0.02"]
             with patch("run_ego_apriltag.shutil.which", return_value="/usr/bin/ffmpeg"), \
                     patch("run_ego_apriltag.subprocess.run", side_effect=run), redirect_stdout(io.StringIO()):
-                main([*common, *left, *right, *sizes])
-            self.assertEqual(len(calls), 5)
+                main([*common, *left, *right, *sizes, *references])
+            self.assertEqual(len(calls), 4)
             self.assertEqual(Path(calls[0][0]).name, "track_ego_apriltag.py")
             start = calls[0].index("--left-tag-ids")
-            self.assertEqual(calls[0][start:start + len(left + right)], left + right)
+            self.assertEqual(calls[0][start:start + len(left + right)],
+                             ["--left-tag-ids", "1", "0", "2", "3", "--right-tag-ids", "6", "4", "5", "7"])
             start = calls[0].index("--left-tagsize")
             self.assertEqual(calls[0][start:start + len(sizes)], sizes)
             self.assertNotIn("--tagsize", calls[0])
             settings = json.loads((output / "run_settings.json").read_text())
             self.assertEqual(settings["tagsizes"], {"left": .030, "right": .020})
-            for index, side in ((1, "left"), (3, "right")):
+            self.assertEqual((settings["left_reference"], settings["right_reference"]), (1, 6))
+            for index, side in ((1, "left"), (2, "right")):
                 self.assertEqual(Path(calls[index][0]).name, "recover_ego_apriltag.py")
                 self.assertEqual(calls[index][1:4], [str(output / "tracking" / side), "--output", str(output / side)])
-                self.assertEqual(Path(calls[index + 1][0]).name, "render_ego_recovery.py")
-                self.assertEqual(calls[index + 1][-1], str(output / side))
+            self.assertEqual(Path(calls[3][0]).name, "render_ego_recovery.py")
+            self.assertIn("--dual-grippers", calls[3])
+            self.assertEqual(calls[3][-1], str(output))
             for invalid in (left, [*left, "--right-tag-ids", "0", "5"],
-                            [*left, *right, "--reference", "0"]):
+                            [*left, *right, "--reference", "0"], [*left, *right, "--left-reference", "6"],
+                            ["--tag-ids", "0", "1", "--right-reference", "1"]):
                 with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     parse_args([*common, "--tagsize", ".020", *invalid])
 

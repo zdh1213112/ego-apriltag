@@ -124,19 +124,27 @@ CUDA 结果目录自动加 `_cuda`，保留之前的 CPU 结果；CPU 目录没�
 
 每只夹爪贴四个相对固定、检测边长相同的码。两边使用同一家族，检测边长可以分别指定。推荐左爪贴 ID 0、1、2、3，右爪贴 ID 4、5、6、7。这样即使只看到一枚码，也能确定它属于哪只夹爪。两边共用三个 ID 时，一旦区分左右的那枚码被挡住，剩下的码可能无法确定归属。
 
-录制时先让每只夹爪的参考码与本侧其他码有足够的清晰共视。每个列表的第一个 ID 是该夹爪的参考码。下面以 30 mm 的 `tag36h11` 为例，将录制路径和检测边长换成实测值。
+录制时先让每只夹爪的参考码与本侧其他码有足够的清晰共视。用 `--left-reference` 和 `--right-reference` 分别选择参考码，每侧的参考 ID 必须在本侧的列表里。省略某侧参数时，默认使用该侧列表的第一个 ID。下面以 30 mm 的 `tag36h11` 为例，将录制路径和检测边长换成实测值。
 
 ```bash
 /usr/bin/python3 scripts/run_ego_apriltag.py recordings/dual_gripper_recording \
   --family tag36h11 --tagsize 0.030 --device cuda \
   --left-tag-ids 0 1 2 3 --right-tag-ids 4 5 6 7 \
+  --left-reference 0 --right-reference 4 \
   --recovery on --max-gap-frames 3 --trail-seconds 1.5 \
   --output outputs/dual_grippers
 ```
 
 如果左爪检测边长为 30 mm、右爪为 20 mm，把 `--tagsize 0.030` 替换为 `--left-tagsize 0.030 --right-tagsize 0.020`。两个值的单位都是米。每侧用自己的尺寸标定码间外参、求解位姿、恢复丢帧和绘制预览。
 
-主跟踪对每路原图只做一次全图检测，随后按 ID 分组，各自估计码间外参和位姿。恢复也按夹爪分别执行。最终结果位于 `outputs/dual_grippers/left/` 和 `outputs/dual_grippers/right/`，每侧各有 `global_poses.csv`、`global_poses.npz`、`tag_alignment.json` 和 `tracking_preview.mp4`。开启恢复时，恢复前的结果保存在 `tracking/left/` 和 `tracking/right/`。
+主跟踪对每路原图只做一次全图检测，随后按 ID 分组，各自估计码间外参、位姿并恢复缺口。左右各自的 `global_poses.csv`、`global_poses.npz` 和 `tag_alignment.json` 分别位于 `left/` 和 `right/`，恢复前的结果位于 `tracking/left/` 和 `tracking/right/`。
+
+双爪预览位于 `outputs/dual_grippers/tracking_preview.mp4`。每路相机的同一幅画面叠加左右爪的标记和状态，左爪用青色，右爪用洋红色。已有两侧位姿时，可直接生成合并预览。
+
+```bash
+/usr/bin/python3 scripts/render_ego_recovery.py outputs/dual_grippers \
+  --dual-grippers --trail-seconds 1.5
+```
 
 两侧位姿使用同一组 `cam_0` 时间戳，分别表示左、右参考码在 `cam_0` 下的位姿，平移单位为米。某侧的参考码无法定位或标定时，该侧输出 `lost`，另一侧继续跟踪。如果需要夹爪尖端或机器人 TCP 的位姿，还需要标定它到该侧参考码的固定变换。
 

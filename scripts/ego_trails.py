@@ -37,7 +37,7 @@ class ReferenceTrail:
             segments.append((end - 1, end, opacity, estimated))
         return segments
 
-    def draw(self, image, camera, index):
+    def draw(self, image, camera, index, *, visual_color=(255, 220, 40), show_legend=True):
         height, width = image.shape[:2]
         start = int(np.searchsorted(self.timestamps, self.timestamps[index] - self.seconds * 1e6))
         xyz = self.positions[start:index + 1] @ camera.R.T + camera.t
@@ -53,7 +53,7 @@ class ReferenceTrail:
             clipped, p, q = cv2.clipLine((0, 0, width, height), tuple(p), tuple(q))
             if not clipped:
                 continue
-            color = (0, 165, 255) if estimated else (255, 220, 40)
+            color = (0, 165, 255) if estimated else visual_color
             left, right = max(0, min(p[0], q[0]) - 4), min(width, max(p[0], q[0]) + 5)
             top, bottom = max(0, min(p[1], q[1]) - 4), min(height, max(p[1], q[1]) + 5)
             region = image[top:bottom, left:right]
@@ -63,11 +63,13 @@ class ReferenceTrail:
         if self.valid[index] and visible[-1]:
             point = tuple(np.rint(pixels[-1]).astype(int))
             if 0 <= point[0] < width and 0 <= point[1] < height:
-                color = (0, 165, 255) if self.status[index] == "interpolated" else (255, 220, 40)
+                color = (0, 165, 255) if self.status[index] == "interpolated" else visual_color
                 cv2.circle(image, point, 4, color, -1, cv2.LINE_AA)
-        label = f"Trail: reference ID {self.reference_id}, {self.seconds:g}s | cyan: visual, orange: estimated"
-        cv2.rectangle(image, (0, height - 27), (width, height), (12, 12, 12), -1)
-        cv2.putText(image, label, (8, height - 9), cv2.FONT_HERSHEY_SIMPLEX, .43, (230, 230, 230), 1, cv2.LINE_AA)
+        if show_legend:
+            label = f"Trail: reference ID {self.reference_id}, {self.seconds:g}s | cyan: visual, orange: estimated"
+            cv2.rectangle(image, (0, height - 27), (width, height), (12, 12, 12), -1)
+            cv2.putText(image, label, (8, height - 9), cv2.FONT_HERSHEY_SIMPLEX, .43,
+                        (230, 230, 230), 1, cv2.LINE_AA)
         return image
 
     def export(self, path):

@@ -1367,7 +1367,7 @@ def plot_tag_results(output, tag_results, global_results=None, reference_id=None
     plt.close(figure)
 
 
-def draw_tag_overlay(image, camera, observation, result, tag_id, axes):
+def draw_tag_overlay(image, camera, observation, result, tag_id, axes, *, label=None):
     scale = np.array([image.shape[1] / camera.width, image.shape[0] / camera.height])
     color = ((0, 230, 255), (255, 210, 80), (240, 130, 255), (80, 255, 180))[tag_id % 4]
     label_at = None
@@ -1387,9 +1387,10 @@ def draw_tag_overlay(image, camera, observation, result, tag_id, axes):
                 label_at = np.rint(pixels[0]).astype(int) + [5, -5]
     if label_at is not None and np.all(label_at >= 0) and np.all(label_at < image.shape[1::-1]):
         position = tuple(np.asarray(label_at, dtype=int))
-        cv2.putText(image, f"ID {tag_id}", position, cv2.FONT_HERSHEY_SIMPLEX,
+        label = f"ID {tag_id}" if label is None else label
+        cv2.putText(image, label, position, cv2.FONT_HERSHEY_SIMPLEX,
                     .4, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(image, f"ID {tag_id}", position, cv2.FONT_HERSHEY_SIMPLEX,
+        cv2.putText(image, label, position, cv2.FONT_HERSHEY_SIMPLEX,
                     .4, color, 1, cv2.LINE_AA)
 
 
@@ -1584,9 +1585,10 @@ def track_group(args, outputs, metadata, cameras, timestamps, observations, cand
         global_results, alignment = fuse_tag_results(results, cutoff=args.cutoff, alignment=alignment)
         summary["global_pose"] = export_global_results(args.output, global_results, alignment, tag_ids)
         summary["candidate_selection"] = selection_report
+        summary["max_sync_us"] = args.max_sync_us
         (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         plot_tag_results(args.output, results, global_results, alignment["reference_tag_id"])
-    if not args.no_video:
+    if not args.no_video and not args.grippers:
         render_tag_video(args.recording, args.output, metadata, cameras, frames, results, args, timestamps)
     report = {"frames": summary["frames"], "elapsed_s": round(time.monotonic() - started, 1),
               "output": str(args.output)}
@@ -1624,6 +1626,10 @@ def main(argv=None):
                                           "tagsize": args.tagsizes[name]})
         track_group(group_args, {tag_id: outputs[tag_id] for tag_id in ids},
                     metadata, cameras, timestamps, observations, candidates)
+    if args.grippers and not args.no_video:
+        from render_ego_recovery import render
+
+        render(args.output, trail_seconds=args.trail_seconds, dual_grippers=True)
 
 
 if __name__ == "__main__":

@@ -82,7 +82,7 @@ def parse_args(argv=None):
         args.max_gap_frames = 0
     if args.grippers:
         if args.reference is not None:
-            parser.error("双夹爪模式使用各自列表的第一个 ID 作为参考码")
+            parser.error("双夹爪模式请使用 --left-reference 和 --right-reference")
         left, right = args.tagsizes["left"], args.tagsizes["right"]
         left_ref, right_ref = args.grippers["left"][0], args.grippers["right"][0]
         if left == right:
@@ -110,7 +110,7 @@ def parse_args(argv=None):
         + ("_no_filter" if args.no_filter else ""))).resolve()
     if args.output == args.recording or args.output.is_file():
         parser.error("结果目录必须与原始录制目录分开，且不能是文件")
-    if args.recovery == "on" and not shutil.which("ffmpeg"):
+    if (args.recovery == "on" or args.grippers) and not shutil.which("ffmpeg"):
         parser.error("生成预览需要 FFmpeg，请先完成 README 中的安装步骤")
     return args
 
@@ -135,7 +135,7 @@ def main(argv=None):
         "--alignment-max-translation", str(args.alignment_max_translation),
         "--alignment-max-rotation", str(args.alignment_max_rotation),
         "--trail-seconds", str(args.trail_seconds), "--output", str(tracking)]
-    if recovery_enabled:
+    if recovery_enabled or args.grippers:
         track_command.append("--no-video")
     if args.reuse_detections:
         track_command.append("--reuse-detections")
@@ -145,7 +145,7 @@ def main(argv=None):
     if recovery_enabled:
         for name in groups:
             prefix = {"left": "左爪", "right": "右爪", "": ""}[name]
-            commands.extend([(prefix + "恢复短暂丢帧", [
+            commands.append((prefix + "恢复短暂丢帧", [
                 "recover_ego_apriltag.py", str(tracking / name), "--output", str(output / name),
                 "--max-gap-frames", str(args.max_gap_frames), "--cutoff", str(args.cutoff),
                 "--device", args.device,
@@ -153,9 +153,12 @@ def main(argv=None):
                 *(["--patch-recovery"] if args.patch_recovery else []),
                 *(["--pattern-recovery"] if args.pattern_recovery else []),
                 "--max-sync-us", str(args.max_sync_us),
-                "--max-reprojection", str(args.max_reprojection)]),
-                (prefix + "生成预览视频", ["render_ego_recovery.py", "--trail-seconds",
-                                           str(args.trail_seconds), str(output / name)])])
+                "--max-reprojection", str(args.max_reprojection)]))
+    if recovery_enabled or args.grippers:
+        commands.append(("生成双爪预览视频" if args.grippers else "生成预览视频",
+                         ["render_ego_recovery.py", "--trail-seconds", str(args.trail_seconds),
+                          *(["--dual-grippers", "--max-sync-us", str(args.max_sync_us)] if args.grippers else []),
+                          str(output)]))
     output.mkdir(parents=True, exist_ok=True)
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     (output / "run_settings.json").write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
@@ -185,10 +188,12 @@ def main(argv=None):
     for name in groups:
         if name:
             print("左爪" if name == "left" else "右爪")
-        print_result(output / name, recovery_enabled)
+        print_result(output / name, recovery_enabled, show_video=not args.grippers)
+    if args.grippers:
+        print(f"双爪视频：{output / 'tracking_preview.mp4'}")
 
 
-def print_result(output, recovery_enabled):
+def print_result(output, recovery_enabled, show_video=True):
     summary = json.loads((output / "summary.json").read_text())
     alignment = json.loads((output / "tag_alignment.json").read_text())
     visual = summary["image_supported_frames"] if recovery_enabled else summary["valid_frames"]
@@ -199,7 +204,8 @@ def print_result(output, recovery_enabled):
         print(f"参考码 ID {alignment['reference_tag_id']} 未能定位或标定，整段位姿为 lost。")
     if alignment.get("unaligned_tag_ids"):
         print(f"未能标定的标签：{alignment['unaligned_tag_ids']}，未参与统一位姿。")
-    print(f"视频：{output / 'tracking_preview.mp4'}")
+    if show_video:
+        print(f"视频：{output / 'tracking_preview.mp4'}")
     print(f"外参：{output / 'tag_alignment.json'}")
     print(f"位姿：{output / 'global_poses.csv'}")
 

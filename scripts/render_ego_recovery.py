@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Render saved recovered EGO poses, without running detection again."""
+"""Render saved EGO poses, without running detection again."""
 
 import argparse
 from contextlib import contextmanager
 import csv
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -18,6 +19,22 @@ from track_ego_apriltag import (
     project_pose, read_matched_frames,
 )
 from ego_trails import ReferenceTrail
+
+
+GRIPPER_COLORS = {"left": (255, 220, 40), "right": (230, 80, 255)}
+
+
+@dataclass
+class PreviewTrack:
+    recording: Path
+    rows: list
+    poses: np.ndarray
+    timestamps: np.ndarray
+    transforms: dict
+    tagsize: float
+    reference: int
+    max_sync_us: int
+    trail: ReferenceTrail | None
 
 
 @contextmanager
@@ -45,30 +62,36 @@ def h264_writer(path, width, height, fps):
             raise RuntimeError(f"Video encoding failed: {error.decode(errors='replace')}")
 
 
+def draw_projected_tags(image, camera, status, pose, transforms, size, color, prefix=""):
+    if status == "lost":
+        return
+    axes = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1.]]) * size * .6
+    scale = np.array([image.shape[1] / camera.width, image.shape[0] / camera.height])
+    points = object_points(size)
+    for tag_id, offset in transforms.items():
+        tag_pose = pose @ offset
+        center = camera.R @ tag_pose[:3, 3] + camera.t
+        normal = camera.R @ tag_pose[:3, 2]
+        # +Z points into the printed plane; omit its back-facing side.
+        if np.dot(normal, center) <= 0:
+            continue
+        corners = project_pose(camera, tag_pose[:3, :3], tag_pose[:3, 3], points) * scale
+        if not np.isfinite(corners).all() or np.max(np.abs(corners)) >= 5000:
+            continue
+        if (np.any(corners.max(axis=0) < 0)
+                or np.any(corners.min(axis=0) >= image.shape[1::-1])):
+            continue
+        cv2.polylines(image, [np.rint(corners).astype(np.int32)], True,
+                      (0, 190, 255) if status == "interpolated" else color, 1, cv2.LINE_AA)
+        draw_tag_overlay(image, camera, None, {"status": status, "R": tag_pose[:3, :3],
+                                              "t": tag_pose[:3, 3]}, tag_id, axes, label=f"{prefix}ID {tag_id}")
+
+
 def draw_recovered_frame(image, camera, row, pose, transforms, size):
     status, source = row["status"], row["pose_source"]
     estimated = status == "interpolated"
     color = (0, 190, 255) if estimated else ((60, 80, 255) if status == "lost" else (80, 240, 120))
-    axes = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1.]]) * size * .6
-    scale = np.array([image.shape[1] / camera.width, image.shape[0] / camera.height])
-    if status != "lost":
-        for tag_id, offset in transforms.items():
-            tag_pose = pose @ offset
-            center = camera.R @ tag_pose[:3, 3] + camera.t
-            normal = camera.R @ tag_pose[:3, 2]
-            # +Z points into the printed plane; omit its back-facing side.
-            if np.dot(normal, center) <= 0:
-                continue
-            corners = project_pose(camera, tag_pose[:3, :3], tag_pose[:3, 3], object_points(size)) * scale
-            if not np.isfinite(corners).all() or np.max(np.abs(corners)) >= 5000:
-                continue
-            if (np.any(corners.max(axis=0) < 0)
-                    or np.any(corners.min(axis=0) >= image.shape[1::-1])):
-                continue
-            cv2.polylines(image, [np.rint(corners).astype(np.int32)], True,
-                          (0, 190, 255) if estimated else (180, 220, 180), 1, cv2.LINE_AA)
-            draw_tag_overlay(image, camera, None, {"status": status, "R": tag_pose[:3, :3],
-                                                  "t": tag_pose[:3, 3]}, tag_id, axes)
+    draw_projected_tags(image, camera, status, pose, transforms, size, (180, 220, 180))
     source_names = {"original": "original", "original_unverified": "original / unverified",
                     "redetected": "re-detected", "pattern_redetected": "pattern re-detected",
                     "flow_recovered": "flow recovered", "patch_flow": "patch flow",
@@ -86,43 +109,90 @@ def draw_recovered_frame(image, camera, row, pose, transforms, size):
     return image
 
 
-def render(results, width=960, trail_seconds=0., output=None):
-    results = Path(results)
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg with libx264 is required to export H.264 previews")
+def load_preview_track(results, trail_seconds):
     report = json.loads((results / "summary.json").read_text())
-    original = Path(report["original_results"])
-    summary = json.loads((original / "summary.json").read_text())
-    recording = Path(summary["recording"])
-    metadata, cameras, timestamps = load_recording(recording)
+    summary = (json.loads((Path(report["original_results"]) / "summary.json").read_text())
+               if "original_results" in report else report)
     alignment = json.loads((results / "tag_alignment.json").read_text())
     transforms = {int(key): np.array(value) for key, value in alignment["T_reference_tag"].items()}
     with (results / "global_poses.csv").open() as stream:
         rows = list(csv.DictReader(stream))
+    for row in rows:
+        row.setdefault("pose_source", "lost" if row["status"] == "lost" else "original")
     with np.load(results / "global_poses.npz") as payload:
-        poses = payload["T_cam0_global_raw"].copy()
-        if len(rows) != len(poses):
-            raise ValueError("Recovered CSV and NPZ frame counts differ")
-        if not np.array_equal(payload["timestamp_us"], timestamps["cam_0"][:len(rows)]):
-            raise ValueError("Recovered poses and recording timestamps differ")
-        trail = ReferenceTrail(poses, payload["timestamp_us"], payload["status"],
-                               alignment["reference_tag_id"], trail_seconds) if trail_seconds > 0 else None
+        poses = payload["T_cam0_global_raw"]
+        timestamps = payload["timestamp_us"]
+        if len(rows) != len(poses) or not np.array_equal(timestamps, [int(row["timestamp_us"]) for row in rows]):
+            raise ValueError(f"Pose CSV and NPZ timestamps differ in {results}")
+        reference = alignment["reference_tag_id"]
+        trail = ReferenceTrail(poses, timestamps, payload["status"], reference, trail_seconds) if trail_seconds else None
+    max_sync_us = report.get("settings", {}).get("max_sync_us", summary.get("max_sync_us", 1000))
+    return PreviewTrack(Path(summary["recording"]).resolve(), rows, poses, timestamps, transforms,
+                        summary["tagsize_m"], reference, max_sync_us, trail)
+
+
+def draw_grippers_frame(image, camera, tracks, index):
+    row = tracks["left"].rows[index]
+    lines = [(f'{camera.id} / {STREAMS[camera.id]} | frame {row["frame"]} | {float(row["time_s"]):.3f}s',
+              (240, 240, 240))]
+    for side, track in tracks.items():
+        color = GRIPPER_COLORS[side]
+        row = track.rows[index]
+        status = row["status"]
+        if track.trail is not None:
+            track.trail.draw(image, camera, index, visual_color=color, show_legend=False)
+        draw_projected_tags(image, camera, status, track.poses[index], track.transforms,
+                            track.tagsize, color, f"{side[0].upper()} ")
+        state = {"measured": "TRACKING", "flow_only": "FLOW", "lost": "LOST", "interpolated": "ESTIMATED"}[status]
+        ids = row["source_tag_ids"].replace(";", ",") or "-"
+        lines.append((f"{side.upper()} ref {track.reference} | {state} | IDs {ids}", color))
+    cv2.rectangle(image, (0, 0), (image.shape[1], 88), (12, 12, 12), -1)
+    for index, (label, color) in enumerate(lines):
+        cv2.putText(image, label, (10, 23 + index * 27), cv2.FONT_HERSHEY_SIMPLEX, .55, color, 1, cv2.LINE_AA)
+    return image
+
+
+def render(results, width=960, trail_seconds=0., output=None, *, dual_grippers=False, max_sync_us=None):
+    results = Path(results)
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg with libx264 is required to export H.264 previews")
+    inputs = {side: results / side for side in GRIPPER_COLORS} if dual_grippers else {"": results}
+    tracks = {side: load_preview_track(directory, trail_seconds) for side, directory in inputs.items()}
+    primary = next(iter(tracks.values()))
+    recording, rows, reference_times = primary.recording, primary.rows, primary.timestamps
+    if dual_grippers and any(track.recording != recording or not np.array_equal(track.timestamps, reference_times)
+                             for track in tracks.values()):
+        raise ValueError("Left and right gripper poses must share the same recording and timestamps")
+    if max_sync_us is None:
+        max_sync_us = primary.max_sync_us
+        if any(track.max_sync_us != max_sync_us for track in tracks.values()):
+            raise ValueError("Gripper results have different synchronization thresholds; supply --max-sync-us")
+    metadata, cameras, timestamps = load_recording(recording)
+    if not np.array_equal(reference_times, timestamps["cam_0"][:len(rows)]):
+        raise ValueError("Pose and recording timestamps differ")
     output = results if output is None else Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    if trail is not None:
-        trail.export(output / "reference_trail.csv")
-    (output / "render_settings.json").write_text(json.dumps({
-        "results": str(results.resolve()), "reference_tag_id": alignment["reference_tag_id"],
+    for side, track in tracks.items():
+        if track.trail is not None:
+            (output / side).mkdir(exist_ok=True)
+            track.trail.export(output / side / "reference_trail.csv")
+    settings = {
+        "results": str(results.resolve()),
         "trail_seconds": trail_seconds, "trail_coordinate_frame": "cam_0", "trail_pose": "raw",
-        "estimated_trail_color": "orange", "visual_trail_color": "cyan",
-    }, indent=2) + "\n")
-    reference_times = timestamps["cam_0"][:len(rows)]
-    max_sync_us = report.get("settings", {}).get("max_sync_us", 1000)
+        "estimated_trail_color": "orange", "max_sync_us": max_sync_us,
+    }
+    if dual_grippers:
+        settings["grippers"] = {side: {"reference_tag_id": track.reference, "outline_bgr": GRIPPER_COLORS[side]}
+                                 for side, track in tracks.items()}
+    else:
+        settings.update(reference_tag_id=primary.reference, visual_trail_color="cyan")
+    (output / "render_settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     fps = 1e6 / float(np.median(np.diff(timestamps["cam_0"]))) if len(timestamps["cam_0"]) > 1 else 30.
     height = round(width * cameras["cam_0"].height / cameras["cam_0"].width / 2) * 2
     previews = output / "camera_previews"
     previews.mkdir(exist_ok=True)
-    samples = {0, len(rows) - 1} | {index for index, row in enumerate(rows) if row["status"] == "interpolated"}
+    samples = {0, len(rows) - 1} | {index for track in tracks.values() for index, row in enumerate(track.rows)
+                                   if row["status"] == "interpolated"}
     for camera_id, stream in STREAMS.items():
         indices = matched_frame_indices(reference_times, timestamps[camera_id], max_sync_us)
         capture = cv2.VideoCapture(str(recording / metadata["files"][f"video_{stream}"]))
@@ -133,10 +203,13 @@ def render(results, width=960, trail_seconds=0., output=None):
                         sink.write(missing_camera_frame(width, height, camera_id).tobytes())
                         continue
                     image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
-                    if trail is not None:
-                        trail.draw(image, cameras[camera_id], index)
-                    image = draw_recovered_frame(image, cameras[camera_id], rows[index], poses[index],
-                                                  transforms, summary["tagsize_m"])
+                    if dual_grippers:
+                        image = draw_grippers_frame(image, cameras[camera_id], tracks, index)
+                    else:
+                        if primary.trail is not None:
+                            primary.trail.draw(image, cameras[camera_id], index)
+                        image = draw_recovered_frame(image, cameras[camera_id], rows[index], primary.poses[index],
+                                                     primary.transforms, primary.tagsize)
                     sink.write(image.tobytes())
         finally:
             capture.release()
@@ -164,13 +237,18 @@ def render(results, width=960, trail_seconds=0., output=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", type=Path, help="Recovered results directory")
+    parser.add_argument("results", type=Path, help="Results directory, or parent of left/ and right/ in dual mode")
+    parser.add_argument("--dual-grippers", action="store_true", help="Overlay both grippers on one four-camera video")
     parser.add_argument("--trail-seconds", type=float, default=0., help="Reference tag motion trail duration; 0 disables")
     parser.add_argument("--output", type=Path, help="Video output directory; pose results are read from the input")
+    parser.add_argument("--max-sync-us", type=int, help="Override the recorded synchronization threshold for preview")
     args = parser.parse_args()
     if not math.isfinite(args.trail_seconds) or args.trail_seconds < 0:
         parser.error("trail-seconds must be a nonnegative finite number")
-    render(args.results, trail_seconds=args.trail_seconds, output=args.output)
+    if args.max_sync_us is not None and args.max_sync_us < 0:
+        parser.error("max-sync-us must be nonnegative")
+    render(args.results, trail_seconds=args.trail_seconds, output=args.output,
+           dual_grippers=args.dual_grippers, max_sync_us=args.max_sync_us)
 
 
 if __name__ == "__main__":
