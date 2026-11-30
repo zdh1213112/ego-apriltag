@@ -7,7 +7,7 @@ The KB model is inverted without OpenCV's peripheral theta clipping.
 
 import argparse
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import itertools
 import json
 from pathlib import Path
@@ -98,6 +98,17 @@ def load_recording(directory):
     metadata = json.loads(metadata_paths[0].read_text())
     calibration_path = directory / metadata["files"]["calibration_camera"]
     cameras = load_cameras(yaml.safe_load(calibration_path.read_text()))
+    if metadata.get("device", {}).get("name") == "EGO-4B":
+        streams = metadata.get("streams", {})
+        for camera_id, stream in STREAMS.items():
+            camera = cameras[camera_id]
+            profile = streams.get(f"color_{stream}", {})
+            video_size = (profile.get("width"), profile.get("height"))
+            # The EGO-4B 1600x1200 profile removes 160 columns from each side of the factory image.
+            if (camera.width, camera.height) == (1920, 1200) and video_size == (1600, 1200):
+                intrinsics = camera.K.copy()
+                intrinsics[0, 2] -= (camera.width - video_size[0]) / 2
+                cameras[camera_id] = replace(camera, K=intrinsics, width=video_size[0])
     files = metadata["files"]
     missing_pts = [f"video_{stream}_pts" for stream in STREAMS.values() if f"video_{stream}_pts" not in files]
     if missing_pts:
@@ -348,16 +359,19 @@ def fit_pose(observations, cameras, size, previous=None, max_error=2.5):
 
 
 def fit_rigid_detections(detections, cameras, points, size, alignment, prior=None, max_error=3.,
-                         allow_single_view=False, max_hypotheses=6):
+                         allow_single_view=False, max_hypotheses=6, *, prior_only=False, initial_gate=None):
     """Choose among duplicate IDs using a common multi-tag, multi-camera pose."""
     if not detections:
         return None
     groups = {}
     hypotheses = [] if prior is None else [prior]
-    inverses = {int(key): np.linalg.inv(value) for key, value in alignment["T_reference_tag"].items()}
+    inverses = ({} if prior_only else
+                {int(key): np.linalg.inv(value) for key, value in alignment["T_reference_tag"].items()})
     for observation in detections:
         key = (observation["camera"], observation["tag_id"])
         groups.setdefault(key, []).append(observation)
+        if prior_only:
+            continue
         for R, t in monocular_candidates(observation, cameras[key[0]], object_points(size)):
             if np.isfinite(t).all() and .03 < np.linalg.norm(t) < 20:
                 hypotheses.append(matrix(R, t) @ inverses[key[1]])
@@ -388,7 +402,7 @@ def fit_rigid_detections(detections, cameras, points, size, alignment, prior=Non
 
     ranked = []
     for T in hypotheses:
-        found, errors = assignments(T, max_error * 2)
+        found, errors = assignments(T, max_error * 2 if initial_gate is None else initial_gate)
         if found:
             ranked.append((score(found, errors), T, found))
     best = None
@@ -508,12 +522,13 @@ def track_tag(gray, previous_gray, camera, detections, detector, tag_id, state, 
 
 
 def collect_tag_observations(directory, outputs, metadata, cameras, timestamps, args,
-                             candidate_observations=None):
+                             candidate_observations=None, *, decoded_only=False):
     """Decode each video frame once, with separate tracking state/cache per ID."""
     device = getattr(args, "device", "cpu")
     detector = create_detector(args.family, device)
     if device == "cuda":
-        print(f"CUDA detector: {detector.gpu_name}; CPU local searches and KB pose fitting", flush=True)
+        cpu_work = "shared-tag association" if decoded_only else "local searches"
+        print(f"CUDA detector: {detector.gpu_name}; CPU {cpu_work} and KB pose fitting", flush=True)
     summaries = {tag_id: {} for tag_id in outputs}
     if candidate_observations is not None:
         candidate_observations.update({tag_id: {} for tag_id in outputs})
@@ -525,6 +540,8 @@ def collect_tag_observations(directory, outputs, metadata, cameras, timestamps, 
                         "family": args.family, "id": tag_id, "frames": args.max_frames,
                         "flow_max_frames": args.flow_max_frames, "tracking_version": 4}
             expected.update(detection_cache_settings(device))
+            if decoded_only:
+                expected["decoded_only"] = True
             if args.reuse_detections and cache.exists():
                 payload = json.loads(cache.read_text())
                 if payload.get("config") != expected:
@@ -554,12 +571,15 @@ def collect_tag_observations(directory, outputs, metadata, cameras, timestamps, 
                 if not ok:
                     raise RuntimeError(f"Early video end: {path}, frame {index}")
                 if image.shape[:2] != (camera.height, camera.width):
-                    raise ValueError("Video resolution differs from calibration")
+                    height, width = image.shape[:2]
+                    raise ValueError(f"{camera_id}: video resolution {width}x{height} differs from "
+                                     f"calibration {camera.width}x{camera.height} ({path})")
                 gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                 detections = [d for d in detector.detect(gray) if d["margin"] >= 25]
                 for tag_id, state in states.items():
-                    observation = track_tag(gray, previous_gray, camera, detections, detector,
-                                            tag_id, state, index, args.flow_max_frames)
+                    observation = (None if decoded_only else
+                                   track_tag(gray, previous_gray, camera, detections, detector,
+                                             tag_id, state, index, args.flow_max_frames))
                     if observation is not None:
                         observation.update(camera=camera_id, frame=index,
                                            timestamp_us=int(timestamps[camera_id][index]))
@@ -575,9 +595,14 @@ def collect_tag_observations(directory, outputs, metadata, cameras, timestamps, 
                     candidates[tag_id].append(choices)
                 previous_gray = gray
                 if index % 120 == 0:
-                    counts = ", ".join(f"ID {tag_id}: {sum(o is not None for o in values)}"
-                                       for tag_id, values in observations.items())
-                    phase = "seed observations (before rigid filtering)" if len(outputs) > 1 else "observed"
+                    if decoded_only:
+                        counts = ", ".join(f"ID {tag_id}: {sum(map(bool, values))}"
+                                           for tag_id, values in candidates.items())
+                        phase = "decoded frames (before gripper association)"
+                    else:
+                        counts = ", ".join(f"ID {tag_id}: {sum(o is not None for o in values)}"
+                                           for tag_id, values in observations.items())
+                        phase = "seed observations (before rigid filtering)" if len(outputs) > 1 else "observed"
                     print(f"{camera_id} {index + 1}/{limit}: {counts} {phase}", flush=True)
         finally:
             capture.release()
@@ -1116,6 +1141,9 @@ def export_global_results(output, results, alignment, tag_ids):
                "n_views", "source_rms_px", "source_tag_ids"]
     columns += [f"{prefix}_{axis}" for prefix in ("raw_t_m", "filtered_t_m") for axis in "xyz"]
     columns += [f"{prefix}_{axis}" for prefix in ("raw_q", "filtered_q") for axis in ("x", "y", "z", "w")]
+    identity = alignment.get("identity_tag_id")
+    if identity is not None:
+        columns.append("identity_tag_id")
     previous_quaternions = [None, None]
     with (output / "global_poses.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
@@ -1139,18 +1167,21 @@ def export_global_results(output, results, alignment, tag_ids):
                 row += [*result["t"], *result["filtered_t"], *quaternions]
             else:
                 row += [np.nan] * 14
+            if identity is not None:
+                row.append(identity)
             writer.writerow(row)
     np.savez_compressed(output / "global_poses.npz", T_cam0_global_raw=raw,
                         T_cam0_global_filtered=filtered, tag_ids=np.array(tag_ids, dtype=np.int64),
                         reference_tag_id=alignment["reference_tag_id"], source_mask=source_mask,
                         timestamp_us=np.array([row["timestamp_us"] for row in results]),
-                        status=np.array([row["status"] for row in results]))
+                        status=np.array([row["status"] for row in results]),
+                        **({"identity_tag_id": identity} if identity is not None else {}))
     (output / "tag_alignment.json").write_text(json.dumps(alignment, indent=2) + "\n")
     return {"reference_tag_id": alignment["reference_tag_id"], "calibration": "tag_alignment.json",
             "poses": "global_poses.npz", "assumption": alignment["assumption"]}
 
 
-def export_tag_results(output, outputs, summaries):
+def export_tag_results(output, outputs, summaries, global_results=None):
     """Combine the per-tag exports, keeping an explicit ID dimension/column."""
     tag_ids = list(outputs)
     arrays, tables = [], []
@@ -1170,6 +1201,9 @@ def export_tag_results(output, outputs, summaries):
     count = len(arrays[0]["timestamp_us"])
     status = np.stack([array["status"] for array in arrays], axis=1)
     global_status, n_valid_tags = aggregate_tag_status(status)
+    if global_results is not None:
+        global_status = np.asarray([row["status"] for row in global_results])
+        n_valid_tags = np.asarray([row["n_valid_tags"] for row in global_results])
     np.savez_compressed(output / "poses.npz", tag_ids=np.array(tag_ids, dtype=np.int64),
                         timestamp_us=arrays[0]["timestamp_us"], status=status,
                         global_status=global_status, n_valid_tags=n_valid_tags,
@@ -1187,11 +1221,12 @@ def export_tag_results(output, outputs, summaries):
                          "n_measured_tags", "active_tag_ids"])
         times = arrays[0]["timestamp_us"]
         for index, timestamp in enumerate(times):
-            active = ";".join(str(tag_id) for slot, tag_id in enumerate(tag_ids)
-                              if status[index, slot] != "lost")
+            active = ([tag_id for slot, tag_id in enumerate(tag_ids) if status[index, slot] != "lost"]
+                      if global_results is None else global_results[index]["source_tag_ids"])
+            measured = (int(np.count_nonzero(status[index] == "measured")) if global_results is None
+                        else len(active) if global_status[index] == "measured" else 0)
             writer.writerow([index, int(timestamp), (int(timestamp) - int(times[0])) * 1e-6,
-                             global_status[index], int(n_valid_tags[index]),
-                             int(np.count_nonzero(status[index] == "measured")), active])
+                             global_status[index], int(n_valid_tags[index]), measured, ";".join(map(str, active))])
     first = summaries[tag_ids[0]]
     summary = {key: first[key] for key in (
         "recording", "family", "tagsize_m", "reference_frame", "transform_convention",
@@ -1206,7 +1241,8 @@ def export_tag_results(output, outputs, summaries):
         coverage_percent=float(np.mean(global_status != "lost") * 100),
         global_measured_frames=int(np.count_nonzero(global_status == "measured")),
         global_flow_only_frames=int(np.count_nonzero(global_status == "flow_only")),
-        global_status_rule="measured if any tag is measured; otherwise flow_only if any tag is flow_only; otherwise lost",
+        global_status_rule=("joint fit from identity-associated observations" if global_results is not None
+                            else "measured if any tag is measured; otherwise flow_only if any tag is flow_only; otherwise lost"),
         frames_any_tag_valid=int(np.count_nonzero(np.any(status != "lost", axis=1))),
         frames_all_tags_valid=int(np.count_nonzero(np.all(status != "lost", axis=1))),
         tags={str(tag_id): {**{key: summaries[tag_id][key] for key in (
@@ -1543,24 +1579,28 @@ def parse_args(argv=None):
     return args
 
 
-def track_group(args, outputs, metadata, cameras, timestamps, observations, candidates):
+def track_group(args, outputs, metadata, cameras, timestamps, observations, candidates, *, association=None):
     tag_ids = list(outputs)
     started = time.monotonic()
-    if len(tag_ids) > 1:
+    if len(tag_ids) > 1 and association is None:
         print(f"Reference ID {tag_ids[0]}; retaining duplicate candidates for rigid-layout selection", flush=True)
     limit = min(len(timestamps["cam_0"]), args.max_frames or len(timestamps["cam_0"]))
     frames, results, summaries = {}, {}, {}
-    for tag_id in outputs:
-        tag_args = argparse.Namespace(**{**vars(args), "tag_id": tag_id})
-        print(f"Solving seed tag ID {tag_id}", flush=True)
-        frames[tag_id] = associate_frames(observations[tag_id], timestamps, args.max_sync_us, limit)
-        results[tag_id] = solve_sequence(frames[tag_id], timestamps, cameras, tag_args)
-    alignment, selection_report = None, None
+    alignment, selection_report, global_results = None, None, None
+    if association is not None:
+        frames, alignment, selection_report, global_results = association
+    else:
+        for tag_id in outputs:
+            tag_args = argparse.Namespace(**{**vars(args), "tag_id": tag_id})
+            print(f"Solving seed tag ID {tag_id}", flush=True)
+            frames[tag_id] = associate_frames(observations[tag_id], timestamps, args.max_sync_us, limit)
+            results[tag_id] = solve_sequence(frames[tag_id], timestamps, cameras, tag_args)
+        if len(tag_ids) > 1:
+            candidate_frames = {tag_id: associate_frames(candidates[tag_id], timestamps, args.max_sync_us, limit)
+                                for tag_id in tag_ids}
+            frames, alignment, selection_report = resolve_rigid_candidates(
+                candidate_frames, results, cameras, args, allow_missing_reference=bool(args.grippers))
     if len(tag_ids) > 1:
-        candidate_frames = {tag_id: associate_frames(candidates[tag_id], timestamps, args.max_sync_us, limit)
-                            for tag_id in tag_ids}
-        frames, alignment, selection_report = resolve_rigid_candidates(
-            candidate_frames, results, cameras, args, allow_missing_reference=bool(args.grippers))
         for tag_id in tag_ids:
             tag_args = argparse.Namespace(**{**vars(args), "tag_id": tag_id})
             print(f"Solving selected target ID {tag_id}", flush=True)
@@ -1580,9 +1620,11 @@ def track_group(args, outputs, metadata, cameras, timestamps, observations, cand
         summaries[tag_id] = export_results(output, results[tag_id], cameras, timestamps,
                                            observations[tag_id], tag_args)
         plot_results(output, results[tag_id], tag_id=tag_id)
-    summary = export_tag_results(args.output, outputs, summaries) if len(tag_ids) > 1 else summaries[tag_ids[0]]
+    summary = (export_tag_results(args.output, outputs, summaries, global_results)
+               if len(tag_ids) > 1 else summaries[tag_ids[0]])
     if len(tag_ids) > 1:
-        global_results, alignment = fuse_tag_results(results, cutoff=args.cutoff, alignment=alignment)
+        if global_results is None:
+            global_results, alignment = fuse_tag_results(results, cutoff=args.cutoff, alignment=alignment)
         summary["global_pose"] = export_global_results(args.output, global_results, alignment, tag_ids)
         summary["candidate_selection"] = selection_report
         summary["max_sync_us"] = args.max_sync_us
@@ -1612,20 +1654,31 @@ def main(argv=None):
     except (ValueError, OSError) as error:
         raise SystemExit(f"error: {error}") from None
     groups = args.grippers or {"": args.tag_ids if args.tag_ids is not None else [args.tag_id]}
-    outputs = {tag_id: args.output / name / f"tag_{tag_id}" if len(ids) > 1 else args.output
-               for name, ids in groups.items() for tag_id in ids}
-    for output in outputs.values():
+    outputs = {name: {tag_id: args.output / name / f"tag_{tag_id}" if len(ids) > 1 else args.output
+                      for tag_id in ids} for name, ids in groups.items()}
+    all_outputs = {tag_id: output for paths in outputs.values() for tag_id, output in paths.items()}
+    detection_outputs = ({tag_id: args.output / "detections" / f"tag_{tag_id}" for tag_id in all_outputs}
+                         if args.shared_gripper_tags else all_outputs)
+    for output in set(detection_outputs.values()).union(output for paths in outputs.values() for output in paths.values()):
         output.mkdir(parents=True, exist_ok=True)
     candidates = {}
-    observations = collect_tag_observations(args.recording, outputs, metadata, cameras, timestamps, args,
-                                           candidate_observations=candidates)
+    observations = collect_tag_observations(args.recording, detection_outputs, metadata, cameras, timestamps, args,
+                                           candidate_observations=candidates, decoded_only=args.shared_gripper_tags)
+    associations = {}
+    if args.shared_gripper_tags:
+        from ego_shared_grippers import associate_grippers
+
+        limit = min(len(timestamps["cam_0"]), args.max_frames or len(timestamps["cam_0"]))
+        frames = {tag_id: associate_frames(rows, timestamps, args.max_sync_us, limit)
+                  for tag_id, rows in candidates.items()}
+        associations = associate_grippers(frames, groups, cameras, timestamps["cam_0"], args)
     for name, ids in groups.items():
         if name:
             print(f"Solving {name} gripper: IDs {', '.join(map(str, ids))}", flush=True)
         group_args = argparse.Namespace(**{**vars(args), "output": args.output / name,
                                           "tagsize": args.tagsizes[name]})
-        track_group(group_args, {tag_id: outputs[tag_id] for tag_id in ids},
-                    metadata, cameras, timestamps, observations, candidates)
+        track_group(group_args, outputs[name], metadata, cameras, timestamps, observations, candidates,
+                    association=associations.get(name))
     if args.grippers and not args.no_video:
         from render_ego_recovery import render
 

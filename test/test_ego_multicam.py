@@ -100,6 +100,33 @@ class RecordingTests(unittest.TestCase):
                         self.assertEqual(values.dtype, np.dtype("int64"))
                         np.testing.assert_array_equal(values, expected[:1] if name == "single_frame" else expected)
 
+    def test_ego_4b_applies_center_crop_once_for_the_known_video_profile(self):
+        profiles = [(1920, 1600, 940., 780.), (1600, 1600, 780., 780.),
+                    (1920, 1920, 940., 940.), (1920, 1280, 940., 940.)]
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            files = {"calibration_camera": "calibration.yaml"}
+            streams, calibration = {}, []
+            for (camera_id, stream), (calibration_width, video_width, cx, _) in zip(STREAMS.items(), profiles):
+                timestamp_file = directory / f"{stream}.csv"
+                timestamp_file.write_text("timestamp_us\n1000000\n")
+                files[f"video_{stream}_pts"] = timestamp_file.name
+                streams[f"color_{stream}"] = {"width": video_width, "height": 1200}
+                calibration.append({"id": camera_id, "distortion_model": "KB",
+                                    "intrinsics": {"fx": 505., "fy": 506., "cx": cx, "cy": 590.},
+                                    "distortion": {f"k{i}": .01 / i for i in range(1, 5)},
+                                    "extrinsics": {"rotation": np.eye(3).tolist(), "translation": [0., 0., 0.]},
+                                    "image_width": calibration_width, "image_height": 1200})
+            (directory / "calibration.yaml").write_text(json.dumps({"cameras": calibration}))
+            (directory / "meta_test.json").write_text(json.dumps({"device": {"name": "EGO-4B"},
+                                                                 "files": files, "streams": streams}))
+            _, cameras, _ = load_recording(directory)
+            self.assertEqual([c.width for c in cameras.values()], [1600, 1600, 1920, 1920])
+            for camera, (_, _, _, cx) in zip(cameras.values(), profiles):
+                self.assertEqual(camera.height, 1200)
+                np.testing.assert_array_equal(camera.K, [[505., 0., cx], [0., 506., 590.], [0., 0., 1.]])
+                np.testing.assert_array_equal(camera.D, [.01 / i for i in range(1, 5)])
+
 
 class MultiTagDetectionTests(unittest.TestCase):
     def detection(self, tag_id):

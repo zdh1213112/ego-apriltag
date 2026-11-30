@@ -35,6 +35,8 @@ class PreviewTrack:
     reference: int
     max_sync_us: int
     trail: ReferenceTrail | None
+    identity: int | None = None
+    identity_confirmed: bool = False
 
 
 @contextmanager
@@ -128,7 +130,8 @@ def load_preview_track(results, trail_seconds):
         trail = ReferenceTrail(poses, timestamps, payload["status"], reference, trail_seconds) if trail_seconds else None
     max_sync_us = report.get("settings", {}).get("max_sync_us", summary.get("max_sync_us", 1000))
     return PreviewTrack(Path(summary["recording"]).resolve(), rows, poses, timestamps, transforms,
-                        summary["tagsize_m"], reference, max_sync_us, trail)
+                        summary["tagsize_m"], reference, max_sync_us, trail,
+                        alignment.get("identity_tag_id"), alignment.get("identity_confirmed", False))
 
 
 def draw_grippers_frame(image, camera, tracks, index):
@@ -145,7 +148,8 @@ def draw_grippers_frame(image, camera, tracks, index):
                             track.tagsize, color, f"{side[0].upper()} ")
         state = {"measured": "TRACKING", "flow_only": "FLOW", "lost": "LOST", "interpolated": "ESTIMATED"}[status]
         ids = row["source_tag_ids"].replace(";", ",") or "-"
-        lines.append((f"{side.upper()} ref {track.reference} | {state} | IDs {ids}", color))
+        identity = "" if track.identity is None else f" ID {track.identity}{'' if track.identity_confirmed else '?'}"
+        lines.append((f"{side.upper()}{identity} ref {track.reference} | {state} | IDs {ids}", color))
     cv2.rectangle(image, (0, 0), (image.shape[1], 88), (12, 12, 12), -1)
     for index, (label, color) in enumerate(lines):
         cv2.putText(image, label, (10, 23 + index * 27), cv2.FONT_HERSHEY_SIMPLEX, .55, color, 1, cv2.LINE_AA)

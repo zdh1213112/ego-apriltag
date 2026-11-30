@@ -26,13 +26,14 @@ def rigid_points(alignment, size):
             for key, value in alignment["T_reference_tag"].items()}
 
 
-def fill_short_pose_gaps(results, max_frames=3, max_span_s=.15):
+def fill_short_pose_gaps(results, max_frames=3, max_span_s=.15, *, excluded_frames=()):
     """Bounded two-sided interpolation; never extrapolate or fill long gaps."""
     completed = [dict(row) for row in results]
+    excluded = set(excluded_frames)
     indices = np.flatnonzero([row["status"] == "lost" for row in results])
     runs = np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1)
     for run in runs:
-        if not len(run) or len(run) > max_frames:
+        if not len(run) or len(run) > max_frames or not excluded.isdisjoint(run):
             continue
         left, right = int(run[0]) - 1, int(run[-1]) + 1
         if left < 0 or right >= len(results):
@@ -165,10 +166,13 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=True)
     summary = json.loads((args.results / "summary.json").read_text())
     alignment = json.loads((args.results / "tag_alignment.json").read_text())
+    shared_mode = bool(alignment.get("shared_tag_ids"))
+    if shared_mode and (args.patch_recovery or args.pattern_recovery):
+        parser.error("Shared-tag grippers require joint association instead of independent patch/pattern recovery")
     recording = Path(summary["recording"])
-    metadata, cameras, timestamps = load_recording(recording)
     results, tag_results = load_results(args.results)
-    windows = recovery_windows(results)
+    # Independent image recovery could reuse the opposite gripper's shared code.
+    windows = [] if shared_mode else recovery_windows(results)
     points = rigid_points(alignment, summary["tagsize_m"])
     if args.pattern_recovery:
         from ego_pattern_recovery import PatternDecoder, recover_pattern_gaps
@@ -182,10 +186,12 @@ def main(argv=None):
             priors[index] = matrix(slerp(results[index]["time_s"]).as_matrix(), a["t"] * (1 - fraction) + b["t"] * fraction)
     from ego_detector import create_detector
     args.device = args.device or summary.get("detector_device", "cpu")
-    detector = create_detector(summary["family"], args.device)
+    if not shared_mode:
+        metadata, cameras, timestamps = load_recording(recording)
+        detector = create_detector(summary["family"], args.device)
     detections = {index: [] for index in priors}
-    reference_times = timestamps["cam_0"][:len(results)]
-    for camera_id, stream in STREAMS.items():
+    for camera_id, stream in (STREAMS.items() if not shared_mode else ()):
+        reference_times = timestamps["cam_0"][:len(results)]
         indices = matched_frame_indices(reference_times, timestamps[camera_id], args.max_sync_us)
         capture = cv2.VideoCapture(str(recording / metadata["files"][f"video_{stream}"]))
         try:
@@ -265,7 +271,8 @@ def main(argv=None):
                                           summary["tagsize_m"], alignment, detector,
                                           args.max_reprojection, args.max_sync_us)
         print(f"Recovered {len(patch_frames)} frames from nearby decoded tag patches", flush=True)
-    completed = fill_short_pose_gaps(recovered, args.max_gap_frames)
+    ambiguous_frames = summary.get("candidate_selection", {}).get("ambiguous_frames", ()) if shared_mode else ()
+    completed = fill_short_pose_gaps(recovered, args.max_gap_frames, excluded_frames=ambiguous_frames)
     state = AdaptiveFilter(None if args.no_filter else args.cutoff)
     for row in completed:
         if row["status"] != "lost":
@@ -317,6 +324,14 @@ def main(argv=None):
     if args.pattern_recovery:
         report["settings"]["pattern_recovery"] = True
         report["pattern_redetections"] = pattern_reads
+    if shared_mode:
+        selection = summary["candidate_selection"]
+        report.update(identity_tag_id=alignment["identity_tag_id"],
+                      identity_observed_frames=selection["identity_observed_frames"],
+                      ambiguous_frames=ambiguous_frames,
+                      monocular_refit_frames=selection.get("monocular_refit_frames", []),
+                      monocular_rejected_frames=selection.get("monocular_rejected_frames", []))
+        report["limitations"][-1] = "Shared codes are associated jointly before recovery; ambiguous frames stay lost."
     (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k not in ("diagnostics", "pattern_redetections")}, indent=2), flush=True)
 

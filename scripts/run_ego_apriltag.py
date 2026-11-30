@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def show_progress(log_path, stopped):
     """Forward frame progress while keeping detailed reports in the log."""
-    pattern = re.compile(r"^(CUDA detector:|cam_\d \d+/\d+|pose \d+/\d+|Solving |Selecting rigid |ID \d+:|Re-detected |Re-decoded |Rendered |Saved )")
+    pattern = re.compile(r"^(CUDA detector:|cam_\d \d+/\d+|pose \d+/\d+|Solving |Selecting rigid |"
+                         r"Associating shared |ID \d+:|Re-detected |Re-decoded |Rendered |Saved )")
     with log_path.open(errors="replace") as stream:
         while True:
             for line in stream:
@@ -66,6 +67,8 @@ def parse_args(argv=None):
         parser.error("--patch-recovery 需要 --recovery on")
     if args.pattern_recovery and (args.family != "tag36h11" or args.recovery == "off"):
         parser.error("--pattern-recovery 需要 --family tag36h11 和 --recovery on")
+    if args.shared_gripper_tags and (args.patch_recovery or args.pattern_recovery):
+        parser.error("共用码模式使用双向实体关联；请移除 --patch-recovery 和 --pattern-recovery")
     if args.device == "cuda":
         from ego_detector import CUDA_FAMILIES
 
@@ -89,6 +92,8 @@ def parse_args(argv=None):
             output_suffix = f"{left * 1000:g}mm_left{left_ref}_right{right_ref}"
         else:
             output_suffix = f"left{left_ref}_{left * 1000:g}mm_right{right_ref}_{right * 1000:g}mm"
+        if args.shared_gripper_tags:
+            output_suffix += f"_shared{max(args.grippers['left'])}_{max(args.grippers['right'])}"
     else:
         if len(args.tag_ids) < 2 or len(set(args.tag_ids)) != len(args.tag_ids) or min(args.tag_ids) < 0:
             parser.error("--tag-ids 需要至少两个不同的非负 ID；单码请使用 track_ego_apriltag.py")
@@ -129,6 +134,7 @@ def main(argv=None):
     track_command = [
         "track_ego_apriltag.py", str(args.recording), "--family", args.family, "--device", args.device,
         *tag_options, *size_options,
+        *(["--shared-gripper-tags"] if args.shared_gripper_tags else []),
         "--max-frames", str(args.max_frames), "--flow-max-frames", str(args.flow_max_frames),
         "--cutoff", str(args.cutoff), "--max-reprojection", str(args.max_reprojection),
         "--max-sync-us", str(args.max_sync_us),
@@ -167,8 +173,10 @@ def main(argv=None):
     progress = None
     try:
         with log_path.open("w") as log:
-            backend = ("CUDA 全图检测；CPU 码字解码、局部重检、光流与 KB 位姿拟合"
-                       if args.device == "cuda" else "CPU（AprilTag / OpenCV / SciPy）")
+            backend = "CPU（AprilTag / OpenCV / SciPy）"
+            if args.device == "cuda":
+                backend = ("CUDA 全图检测；CPU 码字解码、共用码关联与 KB 位姿拟合" if args.shared_gripper_tags
+                           else "CUDA 全图检测；CPU 码字解码、局部重检、光流与 KB 位姿拟合")
             print(f"计算后端：{backend}", flush=True)
             progress = threading.Thread(target=show_progress, args=(log_path, stopped), daemon=True)
             progress.start()
@@ -200,6 +208,9 @@ def print_result(output, recovery_enabled, show_video=True):
     interpolated = summary["interpolated_frames"] if recovery_enabled else 0
     lost = summary["remaining_lost_frames"] if recovery_enabled else summary["lost_frames"]
     print(f"完成：视觉有效 {visual}/{summary['frames']} 帧，插值 {interpolated} 帧，丢失 {lost} 帧。")
+    if "identity_tag_id" in alignment:
+        identity = alignment["identity_tag_id"]
+        print(f"专属码 ID {identity} {'已确认' if alignment['identity_confirmed'] else '未确认'}。")
     if alignment.get("reference_available") is False:
         print(f"参考码 ID {alignment['reference_tag_id']} 未能定位或标定，整段位姿为 lost。")
     if alignment.get("unaligned_tag_ids"):

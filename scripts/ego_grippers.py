@@ -3,6 +3,9 @@
 import math
 
 
+SHARED_POSITION_IDS = frozenset((0, 1, 2))
+
+
 def add_tagsize_options(parser):
     parser.add_argument("--tagsize", type=float, help="单刚体或双爪共用的检测边长，单位为米")
     parser.add_argument("--left-tagsize", type=float, help="左爪检测边长，单位为米")
@@ -33,6 +36,8 @@ def add_gripper_options(parser, tags):
                       help="左爪标签 ID")
     parser.add_argument("--right-tag-ids", type=int, nargs="+",
                         help="右爪标签 ID")
+    parser.add_argument("--shared-gripper-tags", action="store_true",
+                        help="左右共用 0 1 2，各有一个专属身份码，左奇右偶")
     for side, label in (("left", "左爪"), ("right", "右爪")):
         parser.add_argument(f"--{side}-reference", type=int,
                             help=f"{label}参考码 ID，默认使用该侧列表的第一个 ID")
@@ -40,6 +45,8 @@ def add_gripper_options(parser, tags):
 
 def parse_gripper_groups(parser, args):
     if args.left_tag_ids is None and args.right_tag_ids is None:
+        if args.shared_gripper_tags:
+            parser.error("--shared-gripper-tags 需要左右两组标签 ID")
         if args.left_reference is not None or args.right_reference is not None:
             parser.error("--left-reference 和 --right-reference 仅用于双夹爪模式")
         return {}
@@ -49,7 +56,15 @@ def parse_gripper_groups(parser, args):
     for ids in groups.values():
         if len(ids) < 2 or len(set(ids)) != len(ids) or min(ids) < 0:
             parser.error("每只夹爪至少需要两个不同的非负 ID")
-    if set(groups["left"]).intersection(groups["right"]):
+    overlap = set(groups["left"]).intersection(groups["right"])
+    if args.shared_gripper_tags:
+        if overlap != SHARED_POSITION_IDS or any(len(ids) != 4 for ids in groups.values()):
+            parser.error("每侧必须包含 0 1 2 和一个专属码")
+        left_identity = next(iter(set(groups["left"]) - SHARED_POSITION_IDS))
+        right_identity = next(iter(set(groups["right"]) - SHARED_POSITION_IDS))
+        if left_identity % 2 != 1 or right_identity % 2 != 0:
+            parser.error("左爪专属码必须为奇数，右爪专属码必须为偶数")
+    elif overlap:
         parser.error("左右夹爪的标签 ID 必须互不重复")
     for side, ids in groups.items():
         reference = getattr(args, f"{side}_reference")
