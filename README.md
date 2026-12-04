@@ -5,7 +5,7 @@ EGO 四相机 AprilTag Python 扩展
 增加了 Python 图片检测、标签家族示例生成，以及 Orbbec EGO 四相机录制的三维位姿跟踪。
 原始 AprilTag 库、提交历史与许可证保留，官方项目说明见下文。
 
-- [EGO-4B 日常使用：一条命令完成跟踪、恢复和视频](README_EGO_4B.md)
+- [EGO-4B 共用码双爪主流程](README_EGO_4B.md)
 - [求解原理与源码入口：四目如何确定一个位姿、四码外参怎样标定、哪些步骤取平均](docs/EGO_MULTICAM.md#四路如何融合)
 - [EGO-4B 安装与可选设置](docs/EGO_COMMANDS.md)
 - [EGO 四相机跟踪：安装、运行、坐标系和输出说明](docs/EGO_MULTICAM.md)

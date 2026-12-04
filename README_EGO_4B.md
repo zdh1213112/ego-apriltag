@@ -1,14 +1,40 @@
 # EGO-4B AprilTag 使用指南
 
-**操作顺序：准备录制 → 运行处理 → 查看结果。** 跟踪、优化、恢复和视频生成由程序连续执行。
+## 共用定位码，左奇右偶的专属码
 
-本机已经安装好 CPU 和 CUDA 检测后端，直接从第 1 步开始。新电脑先完成一次[安装与编译](docs/EGO_COMMANDS.md#首次使用安装与检查)；使用 NVIDIA GPU 时再完成[CUDA 后端编译](docs/EGO_COMMANDS.md#启用-nvidia-gpu仅首次编译)。
+主流程使用 **AprilTag `tag36h11`**，左右每只夹爪各贴四枚码，**检测边长均为 32 mm**。从黑色外框外缘量边长，外围白边不计入。`0 1 2` 是共用定位码，第四枚是全局唯一的专属码，左爪用奇数，右爪用偶数。
 
-想从源码理解输出位姿，可先读[四目联合求解、码间外参与多码融合](docs/EGO_MULTICAM.md#四路如何融合)。其中用同一段 30 mm 录像说明了外参如何连接，以及一次丢帧恢复实际用了哪些角点。
+| 套件 | 共用定位码 | 左爪专属码 | 右爪专属码 |
+|---|---|---:|---:|
+| 第 1 套 | `0 1 2` | `3` | `4` |
+| 第 2 套 | `0 1 2` | `5` | `6` |
+| 第 3 套 | `0 1 2` | `7` | `8` |
 
-## 1. 准备录制并进入项目
+### 运行共用码双爪
 
-先用 EGOViewer 录好四路相机视频，保留完整录制目录。下面使用本次的 `EGO-4B_AZLCA610091_20261119_181247`。
+在项目根目录运行。把 `recordings/shared_grippers.mcap` 换成实际录制目录或带标定的 MCAP。下面使用第 1 套，**左爪以本侧 `ID 2` 为参考，右爪以本侧 `ID 0` 为参考**。换套件时，在两组 ID 中填各自实际贴的专属码。新电脑先完成[安装与编译](docs/EGO_COMMANDS.md#首次使用安装与检查)和 [CUDA 后端编译](docs/EGO_COMMANDS.md#启用-nvidia-gpu仅首次编译)。
+
+```bash
+/usr/bin/python3 scripts/run_ego_apriltag.py recordings/shared_grippers.mcap \
+  --family tag36h11 --device cuda --shared-gripper-tags \
+  --left-tag-ids 0 1 2 3 --right-tag-ids 0 1 2 4 \
+  --left-tagsize 0.032 --right-tagsize 0.032 \
+  --left-reference 2 --right-reference 0 \
+  --recovery on --max-gap-frames 3 --trail-seconds 1.5 \
+  --output outputs/shared_grippers
+```
+
+### 技术路线
+
+1. **确认身份，标定码间外参。** 用专属码识别左右爪，再从专属码和本侧定位码的清晰共视帧估计固定变换。每枚定位码至少需要 3 个有效共视帧。每段录像每侧对应一只固定夹爪，采集时让左右爪各自独立动一段，有利于区分两套同 ID 的码。
+2. **四目关联，逐帧求姿。** 以 `cam_0` 时间戳同步四路鱼眼图像，按 KB 标定投影。从有专属码的帧向前、向后分配共用码，再用当帧属于各爪的多目角点联合求各自位姿。
+3. **复核跳变，输出结果。** 滤波前用当帧多目角点复核孤立的单目翻转。合格的短缺口可插值，归属有歧义且缺少可靠位姿的帧保留 `lost`。`summary.json` 的 `monocular_refit_frames` 和 `monocular_rejected_frames` 记录复核结果。
+
+`outputs/shared_grippers/tracking_preview.mp4` 在同一个视频里展示左右爪、专属码和参考码。`left/`、`right/` 内各有 `global_poses.csv`、`global_poses.npz` 和 `tag_alignment.json`。位姿表达在 `cam_0` 坐标系下，平移单位为米。
+
+## 录制输入与相机标定
+
+用 EGOViewer 录好四路相机视频，保留完整录制目录。
 
 录制目录里应能找到 `meta_*.json`。命令要指向这一层，不能指向里面的 `part0001/`，也不能填之前生成的结果目录。
 
@@ -25,11 +51,27 @@ EGOViewer 录制目录若声明设备为 EGO-4B、视频为 1600×1200，而对�
 cd /home/zdh/apriltag
 ```
 
-准备好同一物体上的 **ID 0、1、2、3**，标签家族为 **tag36h11**，各码尺寸相同、相对固定。标签边长要量黑色外框外缘，不含外围白边。
+### 先确认标签和边长
 
-## 2. 运行完整处理命令
+手上的码家族和 ID 不明确时，可以先用查码命令。照片会输出家族、ID 和四条像素边长。标注图画出检测器的四个角点，可据此用尺或卡尺量实际检测边。不同家族的检测边界见[标签尺寸示意](tag_family_examples/README.md#tagsize-怎么量)。
 
-复制下面整段执行。这条命令处理完整录制，并以 **ID 0** 为参考标签：
+```bash
+/usr/bin/python3 scripts/inspect_ego_apriltag.py tag_photo.jpg --output outputs/tag_photo_check
+```
+
+要自动测出毫米边长，拍一小段 EGO-4B 录像，让至少两路相机在同一时刻清楚看到同一枚码。程序使用标定后的鱼眼射线三角测量，默认均匀抽取 24 帧，每个 ID 至少需要 3 个通过检查的多目样本。每次可测多个不同的 `(家族, ID)`，每个组合应只对应一枚实物码。重复 ID 或测量不稳定时，程序会在结果中标明原因。
+
+```bash
+/usr/bin/python3 scripts/inspect_ego_apriltag.py recordings/tag_size_check --output outputs/tag_size_check
+```
+
+录像参数也可以直接传带标定的 Taccap `.mcap`。默认使用 CPU 查找仓库支持的 9 个 AprilTag 家族，可用 `--families` 限定范围，用 `--max-frames` 调整录像抽样数。终端显示家族、ID、检测边长和以米为单位的 `--tagsize`。缺少可靠支持的解码会标为待复核候选。设了 `--output` 时会额外保存 `preview.jpg` 和 `summary.json`。
+
+## 单夹爪跟踪
+
+### 运行完整处理命令
+
+单夹爪示例使用同一刚体上的四枚 30 mm `tag36h11`，以 `ID 0` 为参考标签。
 
 ```bash
 /usr/bin/python3 scripts/run_ego_apriltag.py \
@@ -100,7 +142,7 @@ cd /home/zdh/apriltag
 
 终端会明确显示后端，并持续输出相机帧进度、位姿求解和候选筛选进度；详细记录保存到 `processing.log`。CUDA 不可用时会报错，不会静默切回 CPU。未填写 `--device` 的旧命令仍使用 CPU。
 
-## 3. 查看视频、外参和位姿
+### 查看视频、外参和位姿
 
 结束时终端会直接打印“视频”“外参”“位姿”的完整路径。上面的命令对应结果目录为：
 
@@ -122,9 +164,9 @@ outputs/EGO-4B_AZLCA610091_20261119_181247_30mm_ref0_cuda_no_filter/
 
 CUDA 结果目录自动加 `_cuda`，保留之前的 CPU 结果；CPU 目录没有这个后缀。再次运行相同录制、尺寸、参考 ID、后端和滤波配置会更新同一目录。使用 `--output` 时以指定路径为准。
 
-## 同时跟踪左右夹爪
+## 左右夹爪使用独立 ID
 
-每只夹爪贴四个相对固定、检测边长相同的码。两边使用同一家族，检测边长可以分别指定。使用互不重复的 ID 时，可以左爪贴 0、1、2、3，右爪贴 4、5、6、7。使用共用定位码和专属身份码时，用下面的共用码模式。
+每只夹爪贴四个相对固定、检测边长相同的码。两边使用同一家族，检测边长可以分别指定。例如左爪贴 `0 1 2 3`，右爪贴 `4 5 6 7`。
 
 录制时先让每只夹爪的参考码与本侧其他码有足够的清晰共视。用 `--left-reference` 和 `--right-reference` 分别选择参考码，每侧的参考 ID 必须在本侧的列表里。省略某侧参数时，默认使用该侧列表的第一个 ID。下面以 30 mm 的 `tag36h11` 为例，将录制路径和检测边长换成实测值。
 
@@ -149,36 +191,6 @@ CUDA 结果目录自动加 `_cuda`，保留之前的 CPU 结果；CPU 目录没�
 ```
 
 两侧位姿使用同一组 `cam_0` 时间戳，分别表示左、右参考码在 `cam_0` 下的位姿，平移单位为米。某侧的参考码无法定位或标定时，该侧输出 `lost`，另一侧继续跟踪。如果需要夹爪尖端或机器人 TCP 的位姿，还需要标定它到该侧参考码的固定变换。
-
-### 共用定位码，左奇右偶的专属码
-
-每只夹爪都贴 `0 1 2`，第四枚码在所有夹爪之间唯一。奇偶规则只用于第四枚专属码。
-
-| 套件 | 共用定位码 | 左爪专属码 | 右爪专属码 |
-|---|---|---:|---:|
-| 第 1 套 | 0、1、2 | 3 | 4 |
-| 第 2 套 | 0、1、2 | 5 | 6 |
-| 第 3 套 | 0、1、2 | 7 | 8 |
-
-下面用第 1 套、左爪 24 mm、右爪 30 mm，左右都选择本侧的 `ID 2` 为参考坐标系。换一套夹爪时，在两组 ID 中填写各自实际贴的专属码。
-
-```bash
-/usr/bin/python3 scripts/run_ego_apriltag.py recordings/shared_grippers.mcap \
-  --family tag36h11 --device cuda --shared-gripper-tags \
-  --left-tag-ids 0 1 2 3 --right-tag-ids 0 1 2 4 \
-  --left-tagsize 0.024 --right-tagsize 0.030 \
-  --left-reference 2 --right-reference 2 \
-  --recovery on --max-gap-frames 3 --trail-seconds 1.5 \
-  --output outputs/shared_grippers
-```
-
-脚本先在整段录像中确认专属码，再从专属码与本侧定位码共视的画面估计固定外参。每枚定位码至少需要 3 个有效共视帧。同尺寸的两只爪应有相对运动，或分别拍一段清晰画面，让算法能区分哪组共用码随哪枚专属码运动。一段录像内每侧对应一只固定夹爪。
-
-专属码暂时不可见时，脚本从前后两方向跟踪，用四目鱼眼投影和位姿连续性给当帧检测到的定位码分配归属。同一个角点观测只属于一侧。若剩余的图像证据不足以确定归属和位姿，该帧保留为 `lost`。`--recovery on` 可插值填补其他短缺口。共用码模式使用联合关联，命令中省略 `--patch-recovery` 和 `--pattern-recovery`。
-
-轨迹滤波前会复核由单路专属码引起的孤立跳变。如果前后帧都有一致的多目位姿，脚本用它们预测当帧，并以当帧的专属码和共用码角点重新联合求解。多目复核通过的帧仍记为 `measured`，图像证据不足的帧进入短缺口处理。`summary.json` 的 `monocular_refit_frames` 和 `monocular_rejected_frames` 分别记录这两类帧号。
-
-合并视频同时标注左右专属码和各自的参考码。每侧的 `global_poses.csv` 和 `global_poses.npz` 记录 `identity_tag_id`，`tag_alignment.json` 中的 `identity_confirmed` 表示该专属码是否成功定位。
 
 ## 20 mm 录像 185124（tagStandard41h12）
 

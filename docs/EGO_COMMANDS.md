@@ -37,7 +37,7 @@ sudo apt install libgflags-dev
 bash scripts/setup_ego_cuda.sh
 ```
 
-脚本按本机显卡架构编译，把固定版本的依赖与后端保存在 `build/ego_cuda/`，不安装 ROS、Docker 或更换 Python 环境。首次编译需要联网；这些构建产物不随 Git 分发。之后使用[完整命令](../README_EGO_4B.md#2-运行完整处理命令)中的 `--device cuda`；切换回 CPU 只需改为 `--device cpu`。主跟踪和离线恢复都会收到该参数。
+脚本按本机显卡架构编译，把固定版本的依赖与后端保存在 `build/ego_cuda/`，不安装 ROS、Docker 或更换 Python 环境。首次编译需要联网；这些构建产物不随 Git 分发。[共用码双爪命令](../README_EGO_4B.md#运行共用码双爪)使用 `--device cuda`。使用 CPU 时填 `--device cpu`。主跟踪和离线恢复都会收到该参数。
 
 CUDA 加速全图阈值、连通域和四边形查找；码字解码、边缘细化、局部重检、光流、KB 位姿拟合和视频编码仍使用 CPU。支持 `tag36h11` 和 `tagStandard41h12`。更新旧版 CUDA 库时重新执行上面的编译脚本。GPU 失效时明确报错，不自动回退。为保留 20 mm 小码的检出能力，使用原始分辨率的重叠分块检测；CUDA 与 CPU 结果可能有少量差异，仍需检查外参和预览。
 
@@ -45,13 +45,13 @@ GPU 来源为 [Team766/apriltags_cuda](https://github.com/Team766/apriltags_cuda
 
 ## 必填的标签设置
 
-处理命令必须包含 `--family` 和 `--tag-ids`，明确说明标签家族以及需要跟踪的 ID。例如 `--family tag36h11 --tag-ids 0 1 2 3`。程序不会为这两项选择默认值。
+处理命令需要指定 `--family` 和要跟踪的标签 ID。共用码双爪使用 `--left-tag-ids` 和 `--right-tag-ids`，单夹爪使用 `--tag-ids`。
 
-所有标签应在同一物体上，尺寸相同、相对固定；`tag36h11` 的边长量黑色外框外缘，不含外围白边。参考 ID 必须属于实际跟踪的标签。
+同一只夹爪上的标签尺寸相同、相对固定。`tag36h11` 的检测边长从黑色外框外缘量起。参考 ID 必须属于本侧跟踪的标签。
 
 ## 可选参数
 
-标签和优化参数都在[使用说明的完整命令](../README_EGO_4B.md#2-运行完整处理命令)中显式列出，逐项修改对应值。下面是常用调整；已经写过的参数替换原值即可。
+标签和优化参数见[单夹爪示例](../README_EGO_4B.md#运行完整处理命令)。按下表替换命令中的对应参数。
 
 | 需要什么 | 参数 |
 |---|---|
