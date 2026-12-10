@@ -525,10 +525,7 @@ def collect_tag_observations(directory, outputs, metadata, cameras, timestamps, 
                              candidate_observations=None, *, decoded_only=False):
     """Decode each video frame once, with separate tracking state/cache per ID."""
     device = getattr(args, "device", "cpu")
-    detector = create_detector(args.family, device)
-    if device == "cuda":
-        cpu_work = "shared-tag association" if decoded_only else "local searches"
-        print(f"CUDA detector: {detector.gpu_name}; CPU {cpu_work} and KB pose fitting", flush=True)
+    detector = None
     summaries = {tag_id: {} for tag_id in outputs}
     if candidate_observations is not None:
         candidate_observations.update({tag_id: {} for tag_id in outputs})
@@ -555,6 +552,11 @@ def collect_tag_observations(directory, outputs, metadata, cameras, timestamps, 
                 pending[tag_id] = (cache, expected)
         if not pending:
             continue
+        if detector is None:
+            detector = create_detector(args.family, device)
+            if device == "cuda":
+                cpu_work = "shared-tag association" if decoded_only else "local searches"
+                print(f"CUDA detector: {detector.gpu_name}; CPU {cpu_work} and KB pose fitting", flush=True)
         path = directory / metadata["files"][f"video_{stream}"]
         capture = cv2.VideoCapture(str(path))
         if not capture.isOpened():

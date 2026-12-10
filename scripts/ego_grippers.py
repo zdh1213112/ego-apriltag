@@ -3,7 +3,18 @@
 import math
 
 
-SHARED_POSITION_IDS = frozenset((0, 1, 2))
+LEFT_POSITION_IDS = frozenset((0, 1, 2))
+RIGHT_POSITION_IDS = frozenset((3, 4, 5))
+
+
+def gripper_identity(side, ids):
+    """Resolve the private tag independently of the reference or the CLI order."""
+    tags = set(ids)
+    positions = RIGHT_POSITION_IDS if side == "right" and RIGHT_POSITION_IDS <= tags else LEFT_POSITION_IDS
+    if len(tags) != 4 or not positions <= tags:
+        raise ValueError("左爪定位码须为 0 1 2，右爪须为 3 4 5（旧套件为 0 1 2），每侧另加一个专属码")
+    identity, = tags - positions
+    return identity
 
 
 def add_tagsize_options(parser):
@@ -37,13 +48,17 @@ def add_gripper_options(parser, tags):
     parser.add_argument("--right-tag-ids", type=int, nargs="+",
                         help="右爪标签 ID")
     parser.add_argument("--shared-gripper-tags", action="store_true",
-                        help="左右共用 0 1 2，各有一个专属身份码，左奇右偶")
+                        help="按专属码确认身份（左奇右偶）；定位码左 0 1 2、右 3 4 5，兼容旧套件右 0 1 2")
+    parser.add_argument("--validated-layout", nargs="+", metavar="REPORT",
+                        help="实验性重跑，使用 validate_ego_layout.py 为当前录像验收的码间外参")
     for side, label in (("left", "左爪"), ("right", "右爪")):
         parser.add_argument(f"--{side}-reference", type=int,
                             help=f"{label}参考码 ID，默认使用该侧列表的第一个 ID")
 
 
 def parse_gripper_groups(parser, args):
+    if getattr(args, "validated_layout", None) and not args.shared_gripper_tags:
+        parser.error("--validated-layout 需要 --shared-gripper-tags")
     if args.left_tag_ids is None and args.right_tag_ids is None:
         if args.shared_gripper_tags:
             parser.error("--shared-gripper-tags 需要左右两组标签 ID")
@@ -57,11 +72,16 @@ def parse_gripper_groups(parser, args):
         if len(ids) < 2 or len(set(ids)) != len(ids) or min(ids) < 0:
             parser.error("每只夹爪至少需要两个不同的非负 ID")
     overlap = set(groups["left"]).intersection(groups["right"])
+    if overlap and getattr(args, "validated_layout", None):
+        parser.error("--validated-layout 需要左右两组 ID 互不重叠")
     if args.shared_gripper_tags:
-        if overlap != SHARED_POSITION_IDS or any(len(ids) != 4 for ids in groups.values()):
-            parser.error("每侧必须包含 0 1 2 和一个专属码")
-        left_identity = next(iter(set(groups["left"]) - SHARED_POSITION_IDS))
-        right_identity = next(iter(set(groups["right"]) - SHARED_POSITION_IDS))
+        try:
+            left_identity = gripper_identity("left", groups["left"])
+            right_identity = gripper_identity("right", groups["right"])
+        except ValueError as error:
+            parser.error(str(error))
+        if left_identity in overlap or right_identity in overlap:
+            parser.error("专属码必须全局唯一，不能出现在对侧标签列表中")
         if left_identity % 2 != 1 or right_identity % 2 != 0:
             parser.error("左爪专属码必须为奇数，右爪专属码必须为偶数")
     elif overlap:

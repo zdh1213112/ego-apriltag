@@ -15,6 +15,35 @@ from run_ego_apriltag import main, parse_args
 
 
 class PipelineTests(unittest.TestCase):
+    def test_documented_32mm_command_runs_verified_recovery_for_each_gripper(self):
+        with TemporaryDirectory() as directory:
+            recording = Path(directory) / "test.mcap"
+            recording.touch()
+            args = [str(recording), "--family", "tag36h11", "--shared-gripper-tags",
+                    "--left-tag-ids", "0", "1", "2", "7", "--right-tag-ids", "3", "4", "5", "8",
+                    "--left-reference", "2", "--right-reference", "3", "--tagsize", ".032",
+                    "--output", str(Path(directory) / "out")]
+            with patch("run_ego_apriltag.subprocess.run") as run, patch("run_ego_apriltag.print_result"), redirect_stdout(io.StringIO()):
+                main([*args, "--max-gap-frames", "3"])
+            calls = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([Path(c[1]).name for c in calls], ["track_ego_apriltag.py", "recover_ego_apriltag.py",
+                                                               "recover_ego_apriltag.py", "render_ego_recovery.py"])
+            for cmd in calls[1:3]:
+                self.assertTrue({"--blur-recovery", "--exposure-recovery", "--refine-trajectory"} <= set(cmd))
+                self.assertEqual(cmd[cmd.index("--max-gap-frames")+1], "3")
+            self.assertIn("--dual-grippers", calls[-1])
+            self.assertFalse(parse_args([*args, "--recovery", "off"]).refine_trajectory)
+            visual_only = parse_args([*args, "--no-interpolation"])
+            self.assertTrue(visual_only.refine_trajectory)
+            self.assertEqual(visual_only.max_gap_frames, 0)
+            other_size = args.copy()
+            other_size[other_size.index("--tagsize")+1] = ".030"
+            self.assertFalse(parse_args(other_size).refine_trajectory)
+            legacy = args.copy()
+            legacy[legacy.index("--right-tag-ids")+1:legacy.index("--right-tag-ids")+5] = ["0","1","2","8"]
+            legacy[legacy.index("--right-reference")+1] = "0"
+            self.assertFalse(parse_args(legacy).refine_trajectory)
+
     def test_dual_grippers_share_detection_and_recover_separately(self):
         with TemporaryDirectory() as temporary:
             recording = Path(temporary) / "recording"
@@ -76,6 +105,15 @@ class PipelineTests(unittest.TestCase):
             different = parse_args([*common, "--left-tagsize", ".030", "--right-tagsize", ".020"])
             self.assertEqual(equal.output.name, "recording_20mm_left0_right4")
             self.assertEqual(different.output.name, "recording_left0_30mm_right4_20mm")
+
+    def test_anchored_gripper_pattern_recovery_requires_disjoint_position_ids(self):
+        with TemporaryDirectory() as temporary:
+            (Path(temporary) / "meta_test.json").write_text("{}")
+            common = [temporary, "--family", "tag36h11", "--tagsize", ".032", "--shared-gripper-tags",
+                      "--pattern-recovery", "--left-tag-ids", "0", "1", "2", "7", "--right-tag-ids"]
+            self.assertTrue(parse_args(common + ["3", "4", "5", "8"]).pattern_recovery)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(common + ["0", "1", "2", "8"])
 
     def test_cuda_default_output_preserves_cpu_results(self):
         with TemporaryDirectory() as temporary:

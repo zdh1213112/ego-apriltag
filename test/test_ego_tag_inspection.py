@@ -16,7 +16,8 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from ego_detector import create_detector
-from inspect_ego_apriltag import APRILTAG_FAMILIES, image_tags, main, measure_detection_edge, summarize_recording_tags
+from inspect_ego_apriltag import (APRILTAG_FAMILIES, image_axes, image_tags, main, measure_detection_edge,
+                                  summarize_recording_tags, tag_preview)
 from track_ego_apriltag import Camera, object_points, project_pose
 
 
@@ -59,6 +60,38 @@ class TagInspectionTests(unittest.TestCase):
         np.testing.assert_allclose(match["corners"], separate["lb-rb-rt-lt"])
         group, = ambiguities
         self.assertEqual({(row["family"], row["id"]) for row in group}, {("tag36h11", 4), ("tag36h10", 2)})
+        self.assertTrue(all("image_axes" not in row for row in group))
+
+    def test_rotated_tag_axes_follow_the_code_in_image_and_preview(self):
+        image = cv2.imread(str(ROOT / "tag_family_examples/apriltag/tag36h11/id_0002.png"))
+        detectors = {"tag36h11": create_detector("tag36h11")}
+        for turn in range(4):
+            with self.subTest(clockwise_quarter_turns=turn):
+                matches, conflicts = image_tags(image, detectors)
+                row, = matches
+                self.assertEqual(row["id"], 2)
+                axes = row["image_axes"]
+                preview = tag_preview(image, matches, conflicts)
+                for name, offset, channel in (("x", 0, 2), ("y", 90, 1)):
+                    error = (axes[f"{name}_deg_cw"] - turn * 90 - offset + 180) % 360 - 180
+                    self.assertAlmostEqual(error, 0., delta=.1)
+                    x, y = np.rint(np.mean([axes["origin_px"], axes[f"{name}_tip_px"]], axis=0)).astype(int)
+                    pixel = preview[y, x].astype(int)
+                    self.assertGreater(pixel[channel], max(np.delete(pixel, channel)) + 60)
+                image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+
+    def test_axes_share_the_projected_center_when_viewed_obliquely(self):
+        # Use a pinhole homography to check center and directions independently of camera calibration.
+        H = np.array([[38., -5., 110.], [14., 30., 95.], [.21, -.13, 1.]])
+
+        def project(x, y):
+            u, v, w = H @ [x, y, 1.]
+            return [u / w, v / w]
+
+        corners = np.float32([project(-1, 1), project(1, 1), project(1, -1), project(-1, -1)])
+        axes = image_axes(corners)
+        for key, point in (("origin_px", (0, 0)), ("x_tip_px", (.85, 0)), ("y_tip_px", (0, .85))):
+            np.testing.assert_allclose(axes[key], project(*point), atol=1e-4)
 
     @staticmethod
     def cameras_and_observations(size):

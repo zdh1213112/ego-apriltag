@@ -6,11 +6,9 @@
 
 **仅新电脑执行一次。** 安装完成后，回到[三步操作](../README_EGO_4B.md)。本机已经安装好的用户跳过本节。
 
-在 Ubuntu 终端中按顺序执行下面整段：
+在 Ubuntu 的仓库根目录执行下面的命令。
 
 ```bash
-cd /home/zdh/apriltag
-
 sudo apt update
 sudo apt install build-essential cmake python3-dev python3-numpy \
   python3-opencv python3-scipy python3-yaml python3-matplotlib python3-pil \
@@ -24,7 +22,16 @@ cmake -S . -B build \
 cmake --build build --parallel 4
 ```
 
-读取 H.264 MCAP 录制还需要在运行跟踪器的 Python 环境中安装 `mcap` 和 `mcap-protobuf-support`。
+读取 H.264 MCAP 还需要 `mcap` 和 `mcap-protobuf-support`。可以用同一系统 Python 创建继承上述系统包的虚拟环境。
+
+```bash
+sudo apt install python3-venv
+/usr/bin/python3 -m venv --system-site-packages .venv
+.venv/bin/python -m pip install mcap mcap-protobuf-support
+.venv/bin/python -c "import cv2.aruco, mcap, mcap_protobuf"
+```
+
+使用这个环境时，将跟踪、查码和测试命令开头的 `/usr/bin/python3` 换成 `.venv/bin/python`。
 
 ## 启用 NVIDIA GPU：仅首次编译
 

@@ -6,7 +6,8 @@ from itertools import combinations
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ego_grippers import SHARED_POSITION_IDS
+from ego_grippers import gripper_identity
+from ego_pattern_recovery import check_held_out_views
 from track_ego_apriltag import (
     AdaptiveFilter, fit_pose, fit_rigid_detections, matrix, monocular_candidates, object_points,
     project_pose, rigid_fit, rigid_transform_consensus, triangulate,
@@ -56,7 +57,7 @@ def reprojection_error(row, cameras, R, t, points):
     return float(np.sqrt(np.mean(np.square(projected - row["corners"]))))
 
 
-def calibrate_from_anchors(anchors, frames, cameras, size, args):
+def calibrate_from_anchors(anchors, frames, cameras, size, args, *, side_specific=False):
     points = object_points(size)
     available = [i for i, pose in enumerate(anchors) if pose is not None and frames[i]]
     if len(available) < 3:
@@ -68,6 +69,33 @@ def calibrate_from_anchors(anchors, frames, cameras, size, args):
         samples = [[candidate for row in frames[i]
                     for candidate in monocular_candidates(row, cameras[row["camera"]], points)]
                    for i in sample]
+    fit = anchor_consensus(anchors, sample, samples, args, "triangulated" if metric else "monocular")
+    if fit is not None or not side_specific:
+        return fit
+
+    # For a side-specific ID, triangulations from different camera pairs can
+    # disagree even when they observe the same physical tag. Fit all its views
+    # together so each frame contributes one pose to the ambiguity check.
+    samples = []
+    duplicate_frames = 0
+    for i in sample:
+        rows = [row for row in frames[i] if row["hamming"] == 0]
+        if len({row["camera"] for row in rows}) < len(rows):
+            samples.append([])
+            duplicate_frames += 1
+            continue
+        pose = None
+        if len(rows) >= 2 and len(anchors[i]["observations"]) >= 2:
+            pose = fit_pose(rows, cameras, size, max_error=args.max_reprojection)
+        samples.append([(pose["R"], pose["t"])] if pose and len(pose["observations"]) >= 2 else [])
+    fit = anchor_consensus(anchors, sample, samples, args, "multiview_fit")
+    # Repeatedly seeing two instances can itself support a competing identity.
+    if fit is None or duplicate_frames >= .8 * fit[0]["support_frames"]:
+        return None
+    return fit
+
+
+def anchor_consensus(anchors, sample, samples, args, method):
     rotations, translations, indices = [], [], []
     for frame, poses in zip(sample, samples):
         anchor = anchors[frame]
@@ -86,22 +114,22 @@ def calibrate_from_anchors(anchors, frames, cameras, size, args):
                                             np.asarray(indices)[other], min_fraction=0, **limits)
     if alternative is not None and alternative["support_frames"] >= .8 * fit["support_frames"]:
         return None
-    return fit, metric, np.unique(np.asarray(indices)[fit["inliers"]]).tolist()
+    return fit, method, np.unique(np.asarray(indices)[fit["inliers"]]).tolist()
 
 
-def calibrate_gripper(tag_ids, candidate_frames, cameras, size, args):
-    identity = next(tag for tag in tag_ids if tag not in SHARED_POSITION_IDS)
+def calibrate_gripper(identity, tag_ids, candidate_frames, cameras, size, args, *, side_specific):
     anchors = anchored_poses(candidate_frames[identity], cameras, size, args.max_reprojection)
     transforms = {identity: np.eye(4)}
     evidence = {}
     for tag_id in tag_ids:
         if tag_id != identity:
-            calibrated = calibrate_from_anchors(anchors, candidate_frames[tag_id], cameras, size, args)
+            calibrated = calibrate_from_anchors(anchors, candidate_frames[tag_id], cameras, size, args,
+                                                side_specific=side_specific)
             if calibrated is not None:
-                fit, metric, support = calibrated
+                fit, method, support = calibrated
                 transforms[tag_id] = fit["T"]
                 evidence[tag_id] = {"tag_id": tag_id, "support_frames": len(support), "inlier_frames": support,
-                                    "method": "triangulated" if metric else "monocular", "accepted": True}
+                                    "method": method, "accepted": True}
     return identity, anchors, transforms, evidence
 
 
@@ -238,6 +266,74 @@ def same_neighborhood(a, b, meters, degrees):
             and Rotation.from_matrix(a[:3, :3].T @ b[:3, :3]).magnitude() <= np.deg2rad(degrees))
 
 
+def contradicted_single_tag(current, rows, cameras, tag_points, size, identity_from_tag, neighbors, max_error):
+    """Veto a flipped single-view solution only with both image and temporal evidence."""
+    if len(current["observations"]) != 1 or not neighbors:
+        return False
+    original, = current["observations"]
+    same_tag = [row for row in rows if row["tag_id"] == original["tag_id"] and row["hamming"] <= 1]
+    if (len(same_tag) < 2 or len({row["camera"] for row in same_tag}) != len(same_tag)
+            or not any(row is original for row in same_tag)):
+        return False
+    R, t = current["R"], current["t"]
+    if not any(reprojection_error(row, cameras, R, t, tag_points) > max_error for row in same_tag):
+        return False
+    fit = fit_pose(same_tag, cameras, size, max_error=max_error)
+    if fit is None or len(fit["observations"]) != len(same_tag):
+        return False
+    alternate = matrix(fit["R"], fit["t"]) @ np.linalg.inv(identity_from_tag)
+    original_pose = matrix(R, t)
+    angle = Rotation.from_matrix(R.T @ alternate[:3, :3]).magnitude()
+    return (angle > np.deg2rad(30.)
+            and all(same_neighborhood(alternate, neighbor, .030, 12.)
+                    and not same_neighborhood(original_pose, neighbor, .030, 30.) for neighbor in neighbors))
+
+
+def recheck_side_specific_poses(poses, frames, offsets, reference, cameras, size, times, max_error):
+    """Jointly solve weak frames from decoded IDs unique to this side, before filtering."""
+    report = {"side_specific_refits": [], "contradicted_monocular_frames": []}
+    if reference not in offsets:
+        return report
+    # Evaluate translation sensitivity at the exported reference tag, whose origin
+    # can be several centimetres from the private tag used internally by the tracker.
+    reference_from_identity = np.linalg.inv(offsets[reference])
+    transforms = {tag: reference_from_identity @ offset for tag, offset in offsets.items()}
+    transforms[reference] = np.eye(4)
+    points = {tag: object_points(size) @ T[:3, :3].T + T[:3, 3] for tag, T in transforms.items()}
+    alignment = {"T_reference_tag": transforms}
+    views = [len({o["camera"] for o in p["observations"]}) if p else 0 for p in poses]
+    errors = [p["source_rms"] for n, p in zip(views, poses) if n >= 3]
+    rms_limit = min(max_error, float(np.percentile(errors, 95))) if errors else None
+    for i, n in enumerate(views):
+        if n >= 2:
+            continue
+        rows = [o for tag in offsets for o in frames[tag][i] if o["source"] in ("decoded", "rectified")]
+        exact = [o for o in rows if o["hamming"] == 0]
+        if (rms_limit is not None and len({o["camera"] for o in exact}) >= 3
+                and len({o["tag_id"] for o in exact}) >= 2
+                and len({(o["camera"], o["tag_id"]) for o in exact}) == len(exact)):
+            fit = fit_rigid_detections(exact, cameras, points, size, alignment, max_error=max_error)
+            if fit and len(fit["observations"]) == len(exact) and fit["source_rms"] <= rms_limit:
+                check = check_held_out_views(fit, cameras, points, size, alignment, max_error)
+                if check is not None:
+                    T = matrix(fit["R"], fit["t"]) @ reference_from_identity
+                    poses[i] = dict(fit, R=T[:3, :3], t=T[:3, 3])
+                    report["side_specific_refits"].append(dict(frame=i, rms_px=fit["source_rms"],
+                                                               baseline_p95_limit_px=rms_limit, **check))
+                    continue
+        if n == 1 and len(poses[i]["observations"]) == 1:
+            # Only use adjacent, independently multiview frames as motion witnesses.
+            neighbors = [matrix(poses[j]["R"], poses[j]["t"]) for j in (i - 1, i + 1)
+                         if 0 <= j < len(poses) and views[j] >= 2 and abs(times[j] - times[i]) <= .05]
+            tag = poses[i]["observations"][0]["tag_id"]
+            offset = offsets[tag]
+            identity_points = object_points(size) @ offset[:3, :3].T + offset[:3, 3]
+            if contradicted_single_tag(poses[i], rows, cameras, identity_points, size, offset, neighbors, max_error):
+                poses[i] = None
+                report["contradicted_monocular_frames"].append(i)
+    return report
+
+
 def recheck_monocular_spikes(resolved, shared_frames, points, alignments, sizes, cameras, times, max_error):
     """Use the enclosing multiview poses to re-test an isolated private-tag pose."""
     reports = {side: {"monocular_refit_frames": [], "monocular_rejected_frames": []} for side in resolved}
@@ -285,14 +381,20 @@ def recheck_monocular_spikes(resolved, shared_frames, points, alignments, sizes,
 
 def associate_grippers(candidate_frames, groups, cameras, timestamps, args):
     """Calibrate on the private IDs, then associate through the clip in both directions."""
-    shared = sorted(SHARED_POSITION_IDS)
+    identities = {side: gripper_identity(side, ids) for side, ids in groups.items()}
+    shared = sorted({tag for side, ids in groups.items() for tag in ids if tag != identities[side]})
     shared_frames = [[row for frame in frames for row in frame]
                      for frames in zip(*(candidate_frames[tag] for tag in shared))]
     count = len(shared_frames)
     times = (timestamps[:count] - timestamps[0]) * 1e-6
-    calibrated = {side: calibrate_gripper(ids, candidate_frames, cameras, args.tagsizes[side], args)
+    side_specific = set(groups["left"]).isdisjoint(groups["right"])
+    calibrated = {side: calibrate_gripper(identities[side], ids, candidate_frames, cameras, args.tagsizes[side], args,
+                                          side_specific=side_specific)
                   for side, ids in groups.items()}
     reject_overlapping_calibrations(calibrated, args)
+    if getattr(args, "validated_layout", None):
+        from validate_ego_layout import apply_validated_layouts
+        apply_validated_layouts(args, groups, calibrated)
     anchors = {side: result[1] for side, result in calibrated.items()}
     offsets = {side: result[2] for side, result in calibrated.items()}
     points = {}
@@ -315,6 +417,16 @@ def associate_grippers(candidate_frames, groups, cameras, timestamps, args):
             ambiguous_frames[side].append(frame)
     rechecked = recheck_monocular_spikes(resolved, shared_frames, points, anchored_alignments,
                                        args.tagsizes, cameras, times, args.max_reprojection)
+    if side_specific:
+        for side, ids in groups.items():
+            joint = recheck_side_specific_poses(
+                resolved[side], candidate_frames, offsets[side], ids[0], cameras, args.tagsizes[side],
+                times, args.max_reprojection)
+            accepted = {entry["frame"] for entry in joint["side_specific_refits"]}
+            ambiguous_frames[side] = [i for i in ambiguous_frames[side] if i not in accepted]
+            rejected = rechecked[side]["monocular_rejected_frames"]
+            rechecked[side]["monocular_rejected_frames"] = [i for i in rejected if i not in accepted]
+            rechecked[side].update(joint)
     return {side: build_results(ids, calibrated[side], resolved[side], ambiguous_frames[side],
                                 timestamps[:count], times, args.cutoff, rechecked[side])
             for side, ids in groups.items()}
@@ -331,7 +443,7 @@ def build_results(ids, calibration, fitted, ambiguous_frames, timestamps, times,
         transforms.update({str(tag): (inverse @ pose).tolist() for tag, pose in offsets.items() if tag != reference})
     alignment = {"reference_tag_id": reference, "reference_available": available,
                  "identity_tag_id": identity, "identity_confirmed": any(anchors),
-                 "shared_tag_ids": sorted(SHARED_POSITION_IDS),
+                 "shared_tag_ids": sorted(tag for tag in ids if tag != identity),
                  "assumption": "One gripper per side, with fixed tag poses calibrated from its private ID.",
                  "transform_convention": "p_reference = T_reference_tag @ p_tag",
                  "T_reference_tag": transforms,

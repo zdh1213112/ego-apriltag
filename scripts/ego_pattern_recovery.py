@@ -231,13 +231,45 @@ def collect_patterns(capture, camera, times, rows, guides, decoder, points, max_
             hits[frame].append(dict(hit, camera=camera.id, corners=hit["corners"] + offset))
 
 
+def check_held_out_views(fit, cameras, points, size, alignment, max_error):
+    """Refit without each camera or the time prior and predict the omitted corners."""
+    observations = fit["observations"]
+    views = {d["camera"] for d in observations}
+    if len(views) < 3 or len(fit["source_tag_ids"]) < 2:
+        return None
+    worst_px = worst_mm = worst_deg = 0.
+    for camera_id in sorted(views):
+        train = [d for d in observations if d["camera"] != camera_id]
+        subset = fit_rigid_detections(train, cameras, points, size, alignment, max_error=max_error)
+        if subset is None or subset["n_views"] < 2:
+            return None
+        R, t = subset["R"], subset["t"]
+        worst_mm = max(worst_mm, float(1000 * np.linalg.norm(t - fit["t"])))
+        worst_deg = max(worst_deg, float(np.degrees(Rotation.from_matrix(R.T @ fit["R"]).magnitude())))
+        for hit in observations:
+            if hit["camera"] == camera_id:
+                pred = project_pose(cameras[camera_id], R, t, points[hit["tag_id"]])
+                worst_px = max(worst_px, float(np.sqrt(np.mean((pred - hit["corners"]) ** 2))))
+    if worst_px > min(1.5, max_error) or worst_mm > 2. or worst_deg > 2.:
+        return None
+    return dict(max_held_out_rms_px=worst_px, max_refit_shift_mm=worst_mm, max_refit_rotation_deg=worst_deg)
+
+
 def recover_pattern_gaps(rows, recording, metadata, cameras, timestamps, points, size, alignment,
-                         decoder, max_error, max_sync_us):
+                         decoder, max_error, max_sync_us, *, verify_views=False, excluded_frames=(), raw_hits=None):
     if not np.array_equal([r["timestamp_us"] for r in rows], timestamps["cam_0"][:len(rows)]):
         raise ValueError("Pattern recovery requires matching reference camera and pose timestamps")
     guides = pose_guides(rows)
+    for index in excluded_frames:
+        guides.pop(index, None)
     if not guides:
         return []
+    if verify_views:
+        errors = [r["source_rms"] for r in rows if r["status"] == "measured" and r["n_views"] >= 3
+                  and np.isfinite(r["source_rms"])]
+        if not errors:
+            return []
+        rms_limit = min(max_error, float(np.percentile(errors, 95)))
     hits = {i: [] for i in guides}
     for camera_id, stream in STREAMS.items():
         capture = cv2.VideoCapture(str(recording / metadata["files"][f"video_{stream}"]))
@@ -247,15 +279,27 @@ def recover_pattern_gaps(rows, recording, metadata, cameras, timestamps, points,
         finally:
             capture.release()
     report = []
+    if raw_hits is not None:
+        raw_hits.update(hits)
     for frame, detections in hits.items():
+        if verify_views:
+            detections = [d for d in detections if d["hamming"] == 0]
         if len({d["camera"] for d in detections}) < 2:
             continue
         fit = fit_rigid_detections(detections, cameras, points, size, alignment, guides[frame][0], max_error)
         if fit is None or fit["n_views"] < 2:
             continue
+        checks = {}
+        if verify_views:
+            if fit["source_rms"] > rms_limit:
+                continue
+            checks = check_held_out_views(fit, cameras, points, size, alignment, max_error)
+            if checks is None:
+                continue
+            checks["baseline_p95_rms_px"] = rms_limit
         observations = fit.pop("observations")
         rows[frame].update(fit, pose_source="pattern_redetected", pattern_observations=observations)
-        report.append(dict(frame=frame, rms_px=fit["source_rms"], observations=[
+        report.append(dict(frame=frame, rms_px=fit["source_rms"], **checks, observations=[
             dict(camera=d["camera"], tag_id=d["tag_id"], corners=d["corners"].tolist(),
                  hamming=d["hamming"], correlation=d["correlation"]) for d in observations]))
     return report

@@ -12,9 +12,12 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from ego_shared_grippers import assign_shared, associate_grippers
+from ego_shared_grippers import (
+    anchored_poses, assign_shared, associate_grippers, calibrate_from_anchors, metric_tag_poses,
+    recheck_side_specific_poses,
+)
 from recover_ego_apriltag import fill_short_pose_gaps
-from track_ego_apriltag import Camera, fit_pose, object_points, parse_args, project_pose
+from track_ego_apriltag import Camera, fit_pose, matrix, monocular_candidates, object_points, parse_args, project_pose
 
 
 class SharedGripperTests(unittest.TestCase):
@@ -28,30 +31,31 @@ class SharedGripperTests(unittest.TestCase):
         args = parse_args(common + ["4", "--shared-gripper-tags", "--left-reference", "2", "--right-reference", "2"])
         self.assertEqual(args.grippers, {"left": [2, 0, 1, 3], "right": [2, 0, 1, 4]})
 
-    def fixture(self, sizes, include_right_identity=True, speed=.011, include_right_shared=True):
+    def fixture(self, sizes, include_right_identity=True, speed=.011, include_right_shared=True, groups=None):
         K = np.array([[550., 0., 320.], [0., 550., 200.], [0., 0., 1.]])
         cameras = {f"cam_{i}": Camera(f"cam_{i}", K, np.zeros(4), np.eye(3), np.array([-.065 * i, 0., 0.]))
                    for i in range(3)}
         times = 1_000_000 + np.arange(30) * 16667
-        frames = {tag: [[] for _ in times] for tag in range(5)}
+        groups = groups or {"left": [2, 0, 1, 3], "right": [2, 0, 1, 4]}
+        frames = {tag: [[] for _ in times] for tags in groups.values() for tag in tags}
         means = {}
-        groups = {"left": [2, 0, 1, 3], "right": [2, 0, 1, 4]}
         offsets = np.array([[0., 0., 0.], [.060, 0., 0.], [0., .060, 0.], [.060, .060, 0.]])
         for side, tags in groups.items():
             left = side == "left"
             size = sizes[side]
+            tag_offsets = dict(zip(sorted(tags), offsets))
             means[side] = []
             for i in range(len(times)):
                 center = np.array([(-1 if left else 1) * (.155 - i * speed),
                                    -.12 if left else .06, .6])
-                means[side].append(center + offsets[2])
+                means[side].append(center + tag_offsets[tags[0]])
                 for tag in tags:
-                    if tag >= 3 and (i not in range(4, 12) and i not in range(22, 26)
-                                     or not left and not include_right_identity):
+                    if tag == max(tags) and (i not in range(4, 12) and i not in range(22, 26)
+                                             or not left and not include_right_identity):
                         continue
-                    if tag < 3 and not left and not include_right_shared:
+                    if tag != max(tags) and not left and not include_right_shared:
                         continue
-                    plane = object_points(size) + offsets[min(tag, 3)]
+                    plane = object_points(size) + tag_offsets[tag]
                     for camera in cameras.values():
                         frames[tag][i].append({"camera": camera.id, "frame": i, "timestamp_us": int(times[i]),
                                                "source": "decoded", "tag_id": tag, "hamming": 0,
@@ -59,6 +63,23 @@ class SharedGripperTests(unittest.TestCase):
         args = SimpleNamespace(tagsizes=sizes, cutoff=None, max_reprojection=2.5,
                                alignment_max_translation=.01, alignment_max_rotation=10.)
         return groups, frames, cameras, times, means, args
+
+    def test_side_specific_position_ids_track_after_private_tags_leave_view(self):
+        options = ["recording", "--tagsize", ".032", "--shared-gripper-tags", "--left-reference", "2",
+                   "--right-reference", "3", "--left-tag-ids", "7", "0", "1", "2", "--right-tag-ids"]
+        for bad in (["3", "4", "6", "8"], ["3", "4", "5", "2"], ["3", "4", "5", "9"]):
+            with self.subTest(ids=bad), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(options + bad)
+        parsed = parse_args(options + ["8", "3", "4", "5"])
+        groups, frames, cameras, times, means, args = self.fixture(parsed.tagsizes, groups=parsed.grippers)
+        sides = associate_grippers(frames, groups, cameras, times, args)
+        for side, identity, positions in (("left", 7, [0, 1, 2]), ("right", 8, [3, 4, 5])):
+            _, alignment, _, rows = sides[side]
+            self.assertEqual(alignment["identity_tag_id"], identity)
+            self.assertEqual(alignment["shared_tag_ids"], positions)
+            self.assertEqual(alignment["reference_tag_id"], 2 if side == "left" else 3)
+            self.assertEqual(rows[-1]["source_tag_ids"], positions)
+            np.testing.assert_allclose([row["t"] for row in rows], means[side], atol=.0005)
 
     def test_offline_tracks_reused_ids_before_between_and_after_identity_anchors(self):
         for sizes in ({"left": .024, "right": .030}, {"left": .030, "right": .030}):
@@ -86,6 +107,72 @@ class SharedGripperTests(unittest.TestCase):
         self.assertEqual(report["identity_observed_frames"], 0)
         self.assertTrue(all(r["status"] == "lost" for r in rows))
         self.assertTrue(all(r["status"] == "measured" for r in sides["left"][3]))
+
+    def test_same_frame_camera_pairs_do_not_veto_a_unique_multiview_tag(self):
+        groups = {"left": [2, 0, 1, 7], "right": [3, 4, 5, 8]}
+        _, frames, cameras, _, _, args = self.fixture({"left": .032, "right": .032}, groups=groups)
+        anchors = anchored_poses(frames[8], cameras, .032, args.max_reprojection)
+
+        def split_pairs(*params):
+            R, t = metric_tag_poses(*params)[0]
+            return [(R, t), (R, t + [.018, 0, 0])]
+
+        with patch("ego_shared_grippers.metric_tag_poses", side_effect=split_pairs):
+            inputs = (anchors, frames[3], cameras, .032, args)
+            self.assertIsNone(calibrate_from_anchors(*inputs))
+            fit, method, support = calibrate_from_anchors(*inputs, side_specific=True)
+            self.assertEqual(method, "multiview_fit")
+            self.assertEqual(len(support), 12)
+            np.testing.assert_allclose(fit["T"][:3, 3], [-.060, -.060, 0.], atol=.0005)
+            frames[3][5].append(frames[3][5][0].copy())
+            _, _, support = calibrate_from_anchors(*inputs, side_specific=True)
+            self.assertEqual(len(support), 11)
+            self.assertNotIn(5, support)
+            for i in (4, 6, 7, 8, 9, 10, 11):
+                frames[3][i].append(frames[3][i][0].copy())
+            self.assertIsNone(calibrate_from_anchors(*inputs, side_specific=True))
+
+    def test_disjoint_refit_uses_image_evidence_for_consecutive_weak_frames(self):
+        groups = {"left": [2, 0, 1, 7], "right": [3, 4, 5, 8]}
+        _, frames, cams, timestamps, means, _ = self.fixture({"left": .032, "right": .032}, groups=groups)
+        offsets = {7: np.eye(4), 2: matrix(np.eye(3), np.array([-.060, 0., 0.]))}
+        # The tracker stores the private-tag pose and exports ID 2 as its reference.
+        truth = [matrix(np.eye(3), p + [.060, 0., 0.]) for p in means["left"]]
+        poses = [dict(R=T[:3, :3], t=T[:3, 3], observations=frames[2][i], source_rms=.5)
+                 for i, T in enumerate(truth)]
+        original = poses[7]
+        for i in (8, 9, 10, 11):
+            poses[i] = dict(R=Rotation.from_rotvec([0., 1.7, 0.]).as_matrix(), t=truth[i][:3, 3],
+                            observations=frames[7][i][:1], source_rms=.3)
+        poses[9] = None
+        frames[2][10].append(frames[2][10][0].copy())  # Duplicate instance.
+        frames[2][11] = []  # Only the private tag remains.
+        report = recheck_side_specific_poses(poses, frames, offsets, 2, cams, .032, timestamps * 1e-6, 2.5)
+        self.assertEqual([r["frame"] for r in report["side_specific_refits"]], [8, 9])
+        self.assertIs(poses[7], original)
+        for i in (8, 9):
+            self.assertEqual(len(poses[i]["observations"]), 6)
+            np.testing.assert_allclose(matrix(poses[i]["R"], poses[i]["t"]), truth[i], atol=1e-8)
+        self.assertEqual(len(poses[10]["observations"]), 1)
+
+    def test_conflicting_second_view_vetoes_boundary_flip_but_cannot_publish_a_pose(self):
+        _, _, cams, _, _, _ = self.fixture({"left": .032, "right": .032})
+        xyz = object_points(.032)
+        R, t = Rotation.from_rotvec([.1, 1., 0.]).as_matrix(), np.array([.03, .02, .35])
+        rows = [dict(camera=c.id, tag_id=8, hamming=int(i == 1), source="decoded",
+                     corners=project_pose(c, R, t, xyz)) for i, c in enumerate(cams.values())]
+        candidates = monocular_candidates(rows[0], cams["cam_0"], xyz)
+        wrong_R, wrong_t = max(candidates, key=lambda v: Rotation.from_matrix(R.T @ v[0]).magnitude())
+        weak = dict(R=wrong_R, t=wrong_t, observations=rows[:1], source_rms=.3)
+        strong = dict(R=R, t=t, observations=rows, source_rms=.6)
+        for sightings, adjacent, rejected in ((rows[:2], strong, True), (rows[:1], strong, False),
+                                             (rows[:2], None, False)):
+            poses = [weak, adjacent]
+            report = recheck_side_specific_poses(poses, {8: [sightings, []]}, {8: np.eye(4)}, 8,
+                                                 cams, .032, np.array([0., .017]), 2.5)
+            self.assertEqual(report["contradicted_monocular_frames"], [0] if rejected else [])
+            self.assertEqual(report["side_specific_refits"], [])
+            self.assertIs(poses[0], None if rejected else weak)
 
     def test_rechecks_flipped_single_view_anchor_before_filtering(self):
         spike = 8

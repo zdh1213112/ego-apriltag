@@ -163,7 +163,9 @@ class MultiTagDetectionTests(unittest.TestCase):
                 args.reuse_detections = True
                 detector.detect.reset_mock()
                 open_video.reset_mock()
-                reused = collect_tag_observations(root, outputs, metadata, cameras, timestamps, args)
+                with patch("track_ego_apriltag.create_detector") as create:
+                    reused = collect_tag_observations(root, outputs, metadata, cameras, timestamps, args)
+                create.assert_not_called()
                 self.assertEqual(reused, observations)
                 detector.detect.assert_not_called()
                 open_video.assert_not_called()

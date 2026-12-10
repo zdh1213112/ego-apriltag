@@ -1,6 +1,7 @@
 """Read four H.264 camera streams and their acquisition timestamps from MCAP."""
 
 from contextlib import ExitStack
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -100,7 +101,32 @@ def inspect_standalone_mcap(path, streams):
         calibration = yaml.safe_load(calibrations[0])
         if named_head:
             apply_head_intrinsics(reader, calibration, channels)
+            serial = head_device_serial(reader, channels)
+            if serial:
+                metadata["device"] = {"serial_number": serial}
     return calibration, metadata, topics
+
+
+def head_device_serial(reader, channels):
+    """Bind the optional device catalog to the head that supplied all four streams."""
+    device_ids = {channel.metadata.get("device_id") for channel in channels.values()}
+    if len(device_ids) != 1:
+        return None
+    device_id = device_ids.pop()
+    if not device_id:
+        return None
+    serials = set()
+    for entry in reader.iter_metadata():
+        if entry.name != "xhe.devices":
+            continue
+        try:
+            devices = json.loads(entry.metadata.get("devices", "[]"))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(devices, list):
+            serials.update(d["serial_number"] for d in devices if isinstance(d, dict)
+                           and d.get("device_id") == device_id and isinstance(d.get("serial_number"), str))
+    return serials.pop() if len(serials) == 1 else None
 
 
 def apply_head_intrinsics(reader, calibration, channels):

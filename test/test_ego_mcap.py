@@ -174,7 +174,7 @@ class McapTests(unittest.TestCase):
                     camera = f"cam_{index}"
                     topic = f"/camera/head/{position}"
                     video_id = writer.register_channel(topic + "/video", "protobuf", video_schema,
-                        {"nominal_fps": "60", "width": "48", "height": "32"})
+                        {"nominal_fps": "60", "width": "48", "height": "32", "device_id": "head-unit"})
                     camera_id = writer.register_channel(topic + "/calibration", "protobuf", camera_schema)
                     calibration["cameras"][index]["extrinsics"]["translation"] = [-40 * index, 0, 0]
                     data = camera_message(width=48, height=32, distortion_model="kannala_brandt",
@@ -186,9 +186,13 @@ class McapTests(unittest.TestCase):
                     writer.add_message(video_id, 1, frame.SerializeToString(), 1)
                 writer.add_attachment(0, 0, "calib_result_cam.yaml", "application/yaml",
                                       json.dumps(calibration).encode())
+                writer.add_metadata("xhe.devices", {"devices": json.dumps([
+                    {"device_id": "auxiliary", "serial_number": "other"},
+                    {"device_id": "head-unit", "serial_number": "head-serial"}])})
                 writer.finish()
 
             metadata, cameras, times = load_recording(path)
+            self.assertEqual(metadata["device"]["serial_number"], "head-serial")
             self.addCleanup(metadata.cleanup)
             for index, (camera, stream) in enumerate(STREAMS.items()):
                 view = cameras[camera]

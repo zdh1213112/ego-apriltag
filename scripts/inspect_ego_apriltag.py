@@ -11,17 +11,32 @@ import cv2
 import numpy as np
 
 from ego_detector import create_detector
-from track_ego_apriltag import STREAMS, load_recording, matched_frame_indices, read_matched_frames, triangulate
+from track_ego_apriltag import STREAMS, load_recording, matched_frame_indices, object_points, read_matched_frames, triangulate
 
 
 APRILTAG_FAMILIES = ("tag16h5", "tag25h9", "tag36h10", "tag36h11", "tagCircle21h7", "tagCircle49h12",
                      "tagCustom48h12", "tagStandard41h12", "tagStandard52h13")
 MIN_MARGIN = 25.
 MIN_MEASURED_FRAMES = 3
+AXIS_COLORS = {"x": (45, 55, 245), "y": (65, 205, 65)}  # BGR
 
 
 def edge_lengths(corners):
     return np.linalg.norm(corners - np.roll(corners, -1, axis=0), axis=1)
+
+
+def image_axes(corners):
+    """Map the tag center and positive axes into this particular camera image."""
+    square = object_points(2.)[:, :2].astype(np.float32)
+    warp = cv2.getPerspectiveTransform(square, corners)
+    probes = np.float32([[[0., 0.], [.85, 0.], [0., .85]]])
+    center, x_tip, y_tip = cv2.perspectiveTransform(probes, warp)[0]
+    axes = {"origin_px": center.tolist()}
+    for name, tip in (("x", x_tip), ("y", y_tip)):
+        dx, dy = tip - center
+        axes[f"{name}_tip_px"] = tip.tolist()
+        axes[f"{name}_deg_cw"] = float(np.degrees(np.arctan2(float(dy), float(dx))) % 360)
+    return axes
 
 
 def same_image_region(a, b):
@@ -57,7 +72,10 @@ def image_tags(image, detectors):
                 candidates.setdefault((row["family"], row["id"]), row)
         entries = list(candidates.values())
         if len(entries) == 1:
-            confirmed.append(entries[0])
+            row = entries[0]
+            if row["hamming"] == 0:
+                row["image_axes"] = image_axes(row["corners"])
+            confirmed.append(row)
         else:
             ambiguous.append(entries)
     return confirmed, ambiguous
@@ -79,11 +97,24 @@ def tag_preview(image, confirmed, ambiguous):
         cv2.polylines(image, [corners], True, color, 2, cv2.LINE_AA)
         for x, y in corners:
             cv2.circle(image, (x, y), 3, color, -1, cv2.LINE_AA)
+        axes = row.get("image_axes")
+        if axes:
+            origin = tuple(np.rint(axes["origin_px"]).astype(int))
+            for name, axis_color in AXIS_COLORS.items():
+                tip = tuple(np.rint(axes[f"{name}_tip_px"]).astype(int))
+                for thickness, stroke in ((4, (25, 25, 25)), (2, axis_color)):
+                    cv2.arrowedLine(image, origin, tip, stroke, thickness, cv2.LINE_AA, tipLength=.3)
         x, y = corners.min(axis=0)
         (label_width, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, .48, 1)
         origin = (max(0, min(x, image.shape[1] - label_width - 2)), max(15, y - 6))
         cv2.putText(image, label, origin, cv2.FONT_HERSHEY_SIMPLEX, .48, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(image, label, origin, cv2.FONT_HERSHEY_SIMPLEX, .48, color, 1, cv2.LINE_AA)
+    if any("image_axes" in row for row in confirmed):
+        for x, name in ((7, "x"), (48, "y")):
+            origin = (x, image.shape[0] - 8)
+            for thickness, stroke in ((4, (25, 25, 25)), (2, AXIS_COLORS[name])):
+                cv2.putText(image, "+" + name.upper(), origin, cv2.FONT_HERSHEY_SIMPLEX, .65, stroke,
+                            thickness, cv2.LINE_AA)
     return image
 
 
@@ -173,7 +204,7 @@ def inspect_recording(source, detectors, max_frames, max_sync_us, max_reprojecti
     reference_times = timestamps["cam_0"][sampled]
     frames = [[] for _ in sampled]
     conflicts = []
-    preview, best_preview_score = None, (-1, -1.)
+    preview, preview_view, best_preview_score = None, None, ()
     for camera_id, stream in STREAMS.items():
         path = source / metadata["files"][f"video_{stream}"]
         indices = matched_frame_indices(reference_times, timestamps[camera_id], max_sync_us)
@@ -193,14 +224,18 @@ def inspect_recording(source, detectors, max_frames, max_sync_us, max_reprojecti
                 frames[slot].extend({**row, "camera": camera_id} for row in confirmed)
                 conflicts.extend({"camera": camera_id, "frame": int(sampled[slot]),
                                   "candidates": [image_entry(row) for row in group]} for group in ambiguous)
-                score = len(confirmed) + len(ambiguous), sum(row["margin"] for row in confirmed)
+                score = (sum("image_axes" in row for row in confirmed), len(confirmed) + len(ambiguous),
+                         sum(row["margin"] for row in confirmed))
                 if score > best_preview_score:
                     preview = (image, confirmed, ambiguous)
+                    preview_view = {"camera": camera_id, "camera_frame": int(indices[slot]),
+                                    "cam0_frame": int(sampled[slot]), "tags": [image_entry(row) for row in confirmed]}
                     best_preview_score = score
         finally:
             capture.release()
     tags = summarize_recording_tags(frames, cameras, max_reprojection)
-    return {"mode": "recording", "scanned_frames": len(sampled), "tags": tags, "ambiguous": conflicts}, preview
+    return {"mode": "recording", "scanned_frames": len(sampled), "tags": tags,
+            "ambiguous": conflicts, "preview_view": preview_view}, preview
 
 
 def print_summary(report):
@@ -224,6 +259,21 @@ def print_summary(report):
         labels = ", ".join(f"{row['family']} ID {row['id']}" for row in conflict["candidates"])
         location = f"第 {conflict['frame']} 帧 {conflict['camera']} · " if "camera" in conflict else ""
         print(f"{location}家族或 ID 有歧义 · {labels}")
+    view = report.get("preview_view")
+    view_tags = view["tags"] if view else report["tags"]
+    if any("image_axes" in row for row in view_tags):
+        location = f"{view['camera']} 第 {view['camera_frame']} 帧" if view else "照片"
+        print(f"{location}中的标签轴方向（画面向右为 0°，顺时针为正，红 +X、绿 +Y）")
+        directions = ("右", "右下", "下", "左下", "左", "左上", "上", "右上")
+        for row in view_tags:
+            if "image_axes" in row:
+                parts = []
+                for name in AXIS_COLORS:
+                    angle = row["image_axes"][f"{name}_deg_cw"]
+                    direction = directions[int((angle + 22.5) // 45) % 8]
+                    parts.append(f"+{name.upper()} {direction} {round(angle) % 360}°")
+                x, y = row["image_axes"]["origin_px"]
+                print(f"{row['family']} · ID {row['id']} · 中心 ({x:.0f}, {y:.0f}) px · " + " · ".join(parts))
 
 
 def main(argv=None):

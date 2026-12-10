@@ -2,35 +2,151 @@
 
 ## 共用定位码，左奇右偶的专属码
 
-主流程使用 **AprilTag `tag36h11`**，左右每只夹爪各贴四枚码，**检测边长均为 32 mm**。从黑色外框外缘量边长，外围白边不计入。`0 1 2` 是共用定位码，第四枚是全局唯一的专属码，左爪用奇数，右爪用偶数。
+主流程使用 **AprilTag `tag36h11`**，左右每只夹爪各贴四枚码，**检测边长均为 32 mm**。从黑色外框外缘量边长，外围白边不计入。不同套件的左爪共用定位码 `0 1 2`，右爪共用定位码 `3 4 5`。每侧另外贴一枚全局唯一的专属码，左奇右偶。
 
-| 套件 | 共用定位码 | 左爪专属码 | 右爪专属码 |
+| 12 月 7 日录像 | 定位码 | 专属码 | 输出参考码 |
 |---|---|---:|---:|
-| 第 1 套 | `0 1 2` | `3` | `4` |
-| 第 2 套 | `0 1 2` | `5` | `6` |
-| 第 3 套 | `0 1 2` | `7` | `8` |
+| 左爪 | `0 1 2` | `7` | `2` |
+| 右爪 | `3 4 5` | `8` | `3` |
 
 ### 运行共用码双爪
 
-在项目根目录运行。把 `recordings/shared_grippers.mcap` 换成实际录制目录或带标定的 MCAP。下面使用第 1 套，**左爪以本侧 `ID 2` 为参考，右爪以本侧 `ID 0` 为参考**。换套件时，在两组 ID 中填各自实际贴的专属码。新电脑先完成[安装与编译](docs/EGO_COMMANDS.md#首次使用安装与检查)和 [CUDA 后端编译](docs/EGO_COMMANDS.md#启用-nvidia-gpu仅首次编译)。
+这是 32 mm 双爪的默认指令，在项目根目录运行。换录像时替换输入路径和输出目录。换套件时，在两组 ID 中填各自实际贴的专属码。旧套件左右都使用 `0 1 2` 的录像也可使用同一开关，按实际贴码填写两侧的 ID 和参考码。新电脑先完成[安装与编译](docs/EGO_COMMANDS.md#首次使用安装与检查)和 [CUDA 后端编译](docs/EGO_COMMANDS.md#启用-nvidia-gpu仅首次编译)。
 
 ```bash
-/usr/bin/python3 scripts/run_ego_apriltag.py recordings/shared_grippers.mcap \
+/usr/bin/python3 scripts/run_ego_apriltag.py recordings/20261207/EP-1796629781880-0003.mcap \
   --family tag36h11 --device cuda --shared-gripper-tags \
-  --left-tag-ids 0 1 2 3 --right-tag-ids 0 1 2 4 \
+  --left-tag-ids 0 1 2 7 --right-tag-ids 3 4 5 8 \
   --left-tagsize 0.032 --right-tagsize 0.032 \
-  --left-reference 2 --right-reference 0 \
+  --left-reference 2 --right-reference 3 \
   --recovery on --max-gap-frames 3 --trail-seconds 1.5 \
-  --output outputs/shared_grippers
+  --output outputs/EP-1796629781880-0003
 ```
+
+上面的 32 mm 配置使用 `--recovery on` 后，程序自动运行码格重读、双向运动与曝光恢复、拖影匹配和多目复核，再生成最终轨迹和视频。有曝光记录时使用该帧的曝光时长。先用当帧多目图像求姿，需要时再用连续五帧拟合运动，并用留出的相机和中间帧复核。只有设备序列号和相机模型都匹配才使用随仓库保存的外参微调量，其他录像直接用自身标定做多目复核。
+
+`--max-gap-frames 3` 只限制最后一步的插值长度。程序先在当帧四路原图上恢复位姿，较长的缺口也逐帧尝试。相机间视差太小但能看到多个不同朝向的码面时，可用已标定的码间位置和朝向求初始位姿，再留出一路相机重算并核对该路图像。需要校正局部角点偏差时，缺口前后的多目观测须分别支持同一个结果。这两类位姿在视频中显示为 `MULTIVIEW`。
+
+当一个码面只能从前后某一个方向跟踪时，程序还会尝试用双向跟踪或当帧解码的码面求姿。至少需要三路相机和两枚码，并通过逐相机留出复核。单向观测用于检查四角形状与整体偏移，当帧原始解码也必须支持结果。通过的帧记为 `face_consensus_multiview`，视频显示 `MULTIVIEW`。
+
+对于仍然缺失或只靠一枚码求姿的帧，默认流程还会检查夹爪上不同码面的纹理。它从缺口两端的多码观测出发，沿原图双向跟踪码内特征，并用另一端检查每条轨迹。拖影较重时，还会拟合不同方向、长度的曝光模板，用码字内部图案验证 ID。两种恢复都至少需要三路同步相机和两枚码，并分别留出相机和码面复算。普通单码角度修正保留原始与滤波轨迹各自的参考点位置。对疑似整个位姿翻转的帧，只有当帧多码观测也支持新位置时才一并更正位置。
+
+视频中的 `TEXTURE` 和 `BLUR FIT` 分别表示双向纹理跟踪和曝光模板拟合。CSV 中对应的 `pose_source` 为 `multiview_texture_flow` 和 `multiview_blur_fit`。各帧的导引端点、图像来源和留出复算结果在单侧 `summary.json` 的 `texture_tracks` 中。`orientation_only` 为真表示该帧只修正了旋转。纯亮度拟合没有独立解码角点时，`source_rms_px` 留空或为 NaN，可查看 `min_pattern_correlation` 和 `holdouts_mm_deg_px`。
+
+所有视觉方法结束后，只有两端有真实视觉位姿、前后速度及旋转一致且连续缺失不超过上限，才插值并在视频中标为 `ESTIMATED`。其余缺口标为 `LOST`。完整视频是 `输出目录/tracking_preview.mp4`，两侧轨迹在 `left/global_poses.csv` 和 `right/global_poses.csv`。每侧 `summary.json` 的 `visual_anchors` 记录末轮视觉恢复来源，`interpolation_brackets` 记录最终插值使用的两个端点。
+
+默认流程还会复核快速转动中的单码姿态跳变，以及孤立的单目深度跳动。通过复核的多码转动修正记录在单侧 `summary.json` 的 `turn_refits`。单目深度修正须同时获得当前帧解码角点和前后各三帧多目轨迹的支持，修正量沿相机视线更新，记录在 `bracketed_monocular_depth`。
+
+### 32 mm 双爪跟踪复测
+
+12 月 7 日两段完整录像使用上面的默认参数。从各爪首次识别起统计，0003 的 2933 帧录像中左右爪均为零缺失；0004 的 4075 帧录像中左爪缺失 50 帧、右爪缺失 61 帧，最长连续缺失分别为 25 帧和 30 帧。两段均为零插值。
+
+12 月 8 日三段 Nokov 复测固定原始检测、夹爪标定、曝光对时和动捕配准，以 12 月 9 日的版本为基线。默认版合计恢复 77 个原先缺失的位姿，其中 66 个来自图像，11 个来自短插值。全部有效位姿为 9812 个，含 14 个插值。以相同刚体参考点、相对 cam_0 的位置评分，有效位姿的平均误差为 5.57 mm。不同录像、安装和运动条件下的缺失数与误差应分别测量。
+
+| 录像 | 左爪缺失（前 → 后） | 右爪缺失（前 → 后） |
+|---|---:|---:|
+| 20:01:16 | 21 → 0 | 18 → 0 |
+| 20:04:25 | 19 → 2 | 3 → 0 |
+| 20:05:31 | 31 → 22 | 13 → 4 |
 
 ### 技术路线
 
-1. **确认身份，标定码间外参。** 用专属码识别左右爪，再从专属码和本侧定位码的清晰共视帧估计固定变换。每枚定位码至少需要 3 个有效共视帧。每段录像每侧对应一只固定夹爪，采集时让左右爪各自独立动一段，有利于区分两套同 ID 的码。
+1. **确认身份，标定码间外参。** 用专属码识别当前套件的两只夹爪，再从专属码和本侧定位码的清晰共视帧估计固定变换。每枚定位码至少需要 3 个有效共视帧。每段录像每侧对应一只固定夹爪。使用左右都贴 `0 1 2` 的旧套件时，让两爪各自独立动一段有助于区分同 ID 的码。
 2. **四目关联，逐帧求姿。** 以 `cam_0` 时间戳同步四路鱼眼图像，按 KB 标定投影。从有专属码的帧向前、向后分配共用码，再用当帧属于各爪的多目角点联合求各自位姿。
 3. **复核跳变，输出结果。** 滤波前用当帧多目角点复核孤立的单目翻转。合格的短缺口可插值，归属有歧义且缺少可靠位姿的帧保留 `lost`。`summary.json` 的 `monocular_refit_frames` 和 `monocular_rejected_frames` 记录复核结果。
 
-`outputs/shared_grippers/tracking_preview.mp4` 在同一个视频里展示左右爪、专属码和参考码。`left/`、`right/` 内各有 `global_poses.csv`、`global_poses.npz` 和 `tag_alignment.json`。位姿表达在 `cam_0` 坐标系下，平移单位为米。
+左右 ID 完全分开时，主流程还会复核单相机结果和缺失帧。程序按 ID 收集本侧已经标定的码，在同一帧独立求姿。至少三路相机、两枚码的无纠错角点全部支持同一位姿，并通过逐相机留出检查后，才采用重算结果。误差检查使用用户指定的参考码原点。恢复输出的 `global_poses.csv` 将这类测量标为 `multiview_refit`，逐帧误差见 `summary.json` 的 `side_specific_refits`。当另一相机的角点和相邻多目测量同时证实单目解翻转，且缺少可靠替代解时，该帧标为 `lost`，来源为 `monocular_conflict`。
+
+如果视频中某侧一直显示 `LOST`，先看该侧 `tag_alignment.json` 的 `identity_confirmed` 和 `reference_available`。前者为真、后者为假时，程序已认出专属码，但没能确定参考码到专属码的固定变换。对于左右定位码分开的套件，若相机对的结果有分歧，程序会尝试在同一帧联合拟合各视角，再跨帧检验固定变换。通过后该定位码的标定方法记作 `multiview_fit`。
+
+默认路线中的 `--pattern-recovery` 复核常规恢复后仍为 `lost` 的帧。程序在邻近位姿引导的原图区域重读码格，仅采用无纠错的解码。新增位姿至少需要三路相机、两枚标签，拟合残差须通过本侧已有多目测量的 P95 门限。每次留出一路相机，用其余视角独立求姿，再检查留出视角中每枚码的角点残差（上限 1.5 px）和姿态变化（上限 2 mm、2°）。这些数值用于检查内部一致性。原来已有的测量、插值和滤波位姿沿用原值，通过复核的新帧在 CSV 中标为 `pattern_redetected`，逐帧复核结果保存在单侧 `summary.json` 的 `pattern_redetections`。
+
+结果目录的 `tracking_preview.mp4` 在同一个视频里展示左右爪、专属码和参考码。`left/`、`right/` 内各有 `global_poses.csv`、`global_poses.npz` 和 `tag_alignment.json`。位姿表达在 `cam_0` 坐标系下，平移单位为米。
+
+### 首次识别后的抓取与移动断轨
+
+默认路线同时启用 `--motion-recovery` 和 `--pattern-recovery`。双向运动恢复处理两端都有图像测量、首尾间隔至多 0.30 秒的内部缺口。从两端实际解码的标签出发，分别在各相机原图上跟踪标签内部纹理。两侧清晰帧还用于估计固定布局投影到该视角时的局部角点偏差。
+
+每个新增位姿需要至少三路相机支持。程序检验前向和后向位姿、两端分别估计的投影偏差，以及逐相机留出的结果。单码求姿仅使用用户指定的参考码，每一路都要有双向纹理轨迹。多码求姿还可以使用当前帧从原图重新读出的无纠错角点。CSV 中的 `status=flow_only`、`pose_source=bidirectional_tag_flow` 表示图像光流恢复，预览显示 `FLOW`。各帧使用的码、起止帧和检查误差记录在单侧 `summary.json` 的 `motion_recoveries` 中。
+
+默认启用的 `--precision-recovery` 会对剩余缺口尝试从实测位姿跟踪码面。每个码面两端各需要至少两个清晰锚点，每个锚点必须有三目、多码测量。候选位姿至少使用三路相机和三个不同 ID。程序分别去掉一路相机或一枚标签重算，位置和旋转变化须在 2 mm、2° 以内，并检查留出的图像角点。新增帧在 CSV 中标为 `relative_tag_flow`。
+
+此选项还对离线轨迹做以当前帧为中心的局部二次拟合，减少运动时的滤波滞后。滤波按相机时间戳计算，在缺帧、插值或时间跳变处断开。原始图像解保存在 `T_cam0_global_raw`，滤波轨迹保存在 `T_cam0_global_filtered`，预览与轨迹线使用后者。`--no-filter` 可关闭滤波。2 mm 和 2° 是算法内部的一致性门限，绝对误差需要独立真值评估。
+
+在带逐帧曝光记录的 Taccap MCAP 上，默认路线会执行 `--exposure-recovery`。它会启用上述精度恢复与原图解码，再检查剩余缺口。当前帧需要三路相机读到参考 ID，前后两个方向还要能从至少三个码面恢复旋转。参考码确定位置，实拍纹理按曝光时长补偿后确定旋转。两者组合后再检查原图角点、逐相机和逐标签复算结果。新增位姿标为 `exposure_tag_flow`，可在每侧的 `summary.json` 查看帧号、锚点和复核误差。
+
+快速移动时，默认启用的 `--blur-recovery` 会利用仍可见的黑白码面。程序从首次识别后仍缺失的位置开始，在前后相邻原图上跟踪码面，将不同长度的运动模糊施加到已知码图案上，再用当帧像素定位码边。至少两路相机要有前后两个方向一致的匹配。三路以上逐相机留出复算，两路时逐码面留出复算。通过检查的帧记为 `status=flow_only`、`pose_source=blurred_face_multiview`。每侧 `summary.json` 的 `blurred_face_recoveries` 记录帧号、使用的 ID 和留出误差。其他边长的 `tag36h11` 专属码套件也可显式指定此选项，要求左右两组 ID 互不重叠。
+
+#### 已有双爪轨迹的短缺口与高速位置
+
+对完成视觉恢复后剩余的缺口，可用缺口前后的视觉观测估计局部速度，在两个端点之间插值。下面的命令可直接处理已有结果目录。`--verify-images` 会额外回读原始相机画面，逐帧检查更多候选插值，并用短间隔内的多目观测校正个别单目深度跳动。窗口上限和实际通过检查的帧数分别记录在结果中。
+
+```bash
+/usr/bin/python3 scripts/refine_ego_trajectory.py outputs/shared_grippers_1207 \
+  --verify-images --max-gap-frames 18 --output outputs/shared_grippers_1207_refined
+/usr/bin/python3 scripts/render_ego_recovery.py --dual-grippers --trail-seconds 1.5 \
+  outputs/shared_grippers_1207_refined
+```
+
+每侧的 `global_poses.csv` 保留原始视觉位姿列，预览使用 `filtered` 列。新增插值记为 `status=interpolated`，视频里显示 ESTIMATED。每个插值帧的两个端点、原图复核结果及单目深度校正量见 `summary.json`。
+
+如果两爪的 `tag36h11` ID 互不重复，且保留了原始四路视频、标定和角点缓存，可以从一段录像的清晰慢速角点估计相机间外参的微调量。程序用该录像前 2/3 的一部分角点拟合，用后 1/3 的前视画面预测侧视角点。通过检查后，同一设备、相同分辨率和相机标定的其他录像也可以直接使用该文件。
+
+```bash
+/usr/bin/python3 scripts/calibrate_ego_window.py outputs/kinematic_1209/final/200116 \
+  --output outputs/window_calibration.json
+/usr/bin/python3 scripts/refine_ego_trajectory.py outputs/kinematic_1209/final/200425 \
+  --window-calibration outputs/window_calibration.json --max-gap-frames 18 \
+  --output outputs/200425_window
+/usr/bin/python3 scripts/render_ego_recovery.py --dual-grippers --trail-seconds 1.5 \
+  outputs/200425_window
+```
+
+程序先用当帧多路图像求姿；有分歧时，再用连续五帧拟合运动，依次留出一路相机和整个中间帧，检查预测是否落回真实码面。新增视觉位姿按原相机标定导出，预览分别显示 MULTIVIEW 和 WINDOW。两类都记为 `status=flow_only`，每个新位姿的像素残差及留出误差见该侧 `summary.json` 的 `visual_anchors`。剩余短缺口仍需通过两端运动一致性检查才能插值。
+
+这两次复核均未通过时，程序还会用前后两个方向都能跟踪到的码面求姿。至少需要三路相机，参考码和其他码面还须各自获得双目支持。程序分别求出两组位姿，要求参考码原点的位置差不超过 3 mm、旋转差不超过 3°，并逐相机留出复核。单向跟踪观测和当帧无纠错的原始解码用于检查冲突。通过的帧在 CSV 中记为 `bidirectional_face_multiview`，视频显示 MULTIVIEW。
+
+对有双目前视画面、相机—IMU 标定文件及 MCAP `/imu` 主题的 EGOViewer 录制目录，可运行 `/usr/bin/python3 scripts/estimate_ego_exposure_clock.py <录制目录> --output exposure_clock.json`。程序比较静止背景的双目视觉里程计和陀螺仪，检查前后半段的时间差。将输出的 `exposure_offset_ms` 原样传给上面的后处理命令，例如 `--exposure-offset-ms -9.982`。此示例数值来自 200116 的 30 fps 录像，新的录制配置应重新估计。
+
+给出时间差时，`global_poses.csv` 还包含同一相机时间域内的 `exposure_timestamp_us`，负时间差表示图像曝光中心早于名义时刻。额外的 `nominal_poses.csv` 和 NPZ 将轨迹采样回原名义时间轴，并记录取值所用的两个帧号。缺少包围该时刻的可靠样本时，该表对应行标为 lost。需要与画面对齐或保留全部可用帧时使用 `global_poses.csv`。
+
+## 跨录像回归验证
+
+把用于调参的录像和独立评估录像按整段录制列入清单。同一段的相邻帧和人工遮帧可用于诊断。检验换设备、装配或光照后的表现时，另留不同采集场次的整段录像。每次比较冻结相同的配置与原始检测，按录像和左右爪报告首次识别后的缺帧、最长断轨、视觉支持帧、插值帧及历史位姿变化。
+
+把同一录像的两个输出目录写入自己的 `manifest.json`。下面的例子使用常规双爪输出，路径相对于清单所在目录。外部动捕数据需保留相同时间戳和参考码坐标系。
+
+```json
+{"recordings": [{"name": "dual_grippers", "role": "validation", "analysis": "tracking_pair", "before": "outputs/before", "after": "outputs/after", "sides": ["left", "right"]}]}
+```
+
+```bash
+/usr/bin/python3 scripts/evaluate_ego_recordings.py manifest.json \
+  --inspect-gaps --output outputs/cross_recording_1208/metrics.json
+```
+
+`tracking_pair` 比较同一录制的两版轨迹，`--inspect-gaps` 另查剩余缺口中的原图码字。`nokov_filter` 在同一原始位姿上复算滤波，分别给出实测帧、纯光流帧和两端有实测支持的光流帧相对 NOKOV 的位置与旋转误差。输出的 `bidirectional_trial` 仅用于评估双向旋转滤波。优先检查每段的中位数和 P95，再汇总覆盖率。
+
+对于左右 ID 互不重复的双爪，可以用同一装配的多段录像交叉检查码间外参。每个时间点要求参考码和待检查标签各自在至少三路原图中零误码读出。脚本单独拟合两枚标签，用其中一枚推算另一枚的位置和旋转。每段分成 12 个连续时间块，交替用于拟合和检查，并从检查中排除旧标定记录的支持帧。只有位置和旋转的中位偏差、P95 在本段检查和每段其他录像上均未上升的变换才会写入候选结果。
+
+```bash
+for side in left right; do
+  /usr/bin/python3 scripts/validate_ego_layout.py \
+    "outputs/shared_grippers_1207_exposure/$side" "outputs/cross_recording_1208/0004/$side" \
+    --output "outputs/mount_validation_1208/layout_$side.json"
+done
+```
+
+要在原跟踪指令上试跑候选标定，追加 `--validated-layout outputs/mount_validation_1208/layout_left.json outputs/mount_validation_1208/layout_right.json`，并给试验指定单独的 `--output` 目录。报告匹配具体录像、标签配置和原标定。对全段回放还应核对断轨与参考码可见时的位置和旋转偏差。绝对轨迹精度需要同步外部动捕。
+
+逐帧复核也可作为对照实验。参考码须有至少三路相机零误码解码，联合估计和每次留出一路相机的估计都要支持修正。对已有实测帧，原始和滤波位姿的位置、旋转偏差都须通过比较，单次修正上限为 2 mm 和 2°。对原有缺口，额外要求候选结果通过双向运动恢复，并与参考码的位置、旋转各自相符。输出的 `layout_variant` 和 `validated_layout` 分别在 CSV 和 NPZ 中标出采用候选标定的帧。12 月 7 日的两段 32 mm 录像上，逐帧复核未减少真实断轨，正式结果继续使用原配置。
+
+```bash
+/usr/bin/python3 scripts/select_ego_layout_replay.py outputs/cross_recording_1208/0004 \
+  outputs/mount_validation_1208/replay_0004 --output outputs/mount_validation_1208/guarded_0004
+/usr/bin/python3 scripts/render_ego_recovery.py outputs/mount_validation_1208/guarded_0004 \
+  --dual-grippers --trail-seconds 1.5
+```
 
 ## 录制输入与相机标定
 
@@ -47,13 +163,13 @@ EGOViewer 录制目录若声明设备为 EGO-4B、视频为 1600×1200，而对�
 
 两种 MCAP 输入都使用消息里的原始采集时间戳。程序用 FFmpeg 临时封装四路 H.264 视频供跟踪、恢复和预览使用，以 `cam_0` 为时间基准。
 
-```bash
-cd /home/zdh/apriltag
-```
+以下命令从克隆仓库的根目录运行。
 
 ### 先确认标签和边长
 
-手上的码家族和 ID 不明确时，可以先用查码命令。照片会输出家族、ID 和四条像素边长。标注图画出检测器的四个角点，可据此用尺或卡尺量实际检测边。不同家族的检测边界见[标签尺寸示意](tag_family_examples/README.md#tagsize-怎么量)。
+手上的码家族、ID 或安装朝向不明确时，可以先用查码命令。照片会输出家族、ID 和四条像素边长。标注图画出检测器的四个角点，可据此用尺或卡尺量实际检测边。不同家族的检测边界见[标签尺寸示意](tag_family_examples/README.md#tagsize-怎么量)。
+
+看安装朝向时，在 `preview.jpg` 中找从码中心出发的箭头，红色是标签的 `+X`，绿色是 `+Y`。终端同时显示它们在当前图像中的方向和角度，画面向右为 0°、向下为 90°、向左为 180°、向上为 270°。例如正对镜头将正向标签顺时针转 90°，就会看到红箭头向下、绿箭头向左。只有家族和 ID 无歧义且无需纠错的解码才显示轴向。
 
 ```bash
 /usr/bin/python3 scripts/inspect_ego_apriltag.py tag_photo.jpg --output outputs/tag_photo_check
@@ -66,6 +182,8 @@ cd /home/zdh/apriltag
 ```
 
 录像参数也可以直接传带标定的 Taccap `.mcap`。默认使用 CPU 查找仓库支持的 9 个 AprilTag 家族，可用 `--families` 限定范围，用 `--max-frames` 调整录像抽样数。终端显示家族、ID、检测边长和以米为单位的 `--tagsize`。缺少可靠支持的解码会标为待复核候选。设了 `--output` 时会额外保存 `preview.jpg` 和 `summary.json`。
+
+`summary.json` 里，照片的 `tags[].image_axes` 保存轴原点、箭头端点的像素坐标，以及从画面向右顺时针量起的角度。录像的 `preview_view` 记录预览所用的相机、帧号和该视图中各标签的轴向。需要参考码在 `cam_0` 下的三维姿态时，使用跟踪命令导出的 `global_poses.csv`。
 
 ## 单夹爪跟踪
 

@@ -10,8 +10,10 @@ from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from track_ego_apriltag import Camera, matrix, object_points
+from ego_pattern_recovery import check_held_out_views
 from recover_ego_apriltag import (
-    fill_short_pose_gaps, fit_rigid_detections, recovery_windows, reject_isolated_excursions, rigid_points,
+    fill_short_pose_gaps, filter_completed, fit_rigid_detections, recovery_windows, reject_isolated_excursions,
+    rigid_points,
 )
 
 
@@ -56,6 +58,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(fitted["status"], "flow_only")
         one_camera = [row for row in observations if row["camera"] == "cam_0"]
         self.assertIsNone(fit_rigid_detections(one_camera, cameras, points, .03, alignment, expected))
+
+    def test_withheld_camera_must_agree_with_other_views(self):
+        cameras, alignment, points, pose, obs = self.fixture()
+        cam = cameras["cam_0"]
+        camera = Camera("cam_2", cam.K, cam.D, np.eye(3), np.array([0., -.12, 0.]))
+        cameras[camera.id] = camera
+        for tag, xyz in points.items():
+            corners = camera.project(xyz @ pose[:3, :3].T + pose[:3, 3] + camera.t)
+            obs.append(dict(camera=camera.id, tag_id=tag, corners=corners, source="decoded"))
+        fit = fit_rigid_detections(obs, cameras, points, .03, alignment)
+        checks = check_held_out_views(fit, cameras, points, .03, alignment, 2.5)
+        self.assertLess(checks["max_held_out_rms_px"], .01)
+        for hit in fit["observations"]:
+            if hit["camera"] == "cam_2":
+                hit["corners"] = hit["corners"] + 5
+        self.assertIsNone(check_held_out_views(fit, cameras, points, .03, alignment, 2.5))
+
+    def test_new_measurements_do_not_change_existing_filtered_poses(self):
+        baseline = self.sequence()
+        baseline[3] = {**baseline[3], "status": "lost"}
+        expanded = [dict(r) for r in baseline]
+        expanded[3].update(status="measured", pose_source="pattern_redetected", t=np.array([.1, .02, .5]))
+        for row in expanded:
+            row.setdefault("pose_source", "original")
+        filter_completed(baseline, 4.)
+        filter_completed(expanded, 4., preserve_baseline=True)
+        for i, row in enumerate(baseline):
+            if row["status"] != "lost":
+                np.testing.assert_array_equal(row["filtered_t"], expanded[i]["filtered_t"])
+                np.testing.assert_array_equal(row["filtered_R"], expanded[i]["filtered_R"])
 
     def sequence(self, count=12):
         return [{"frame": index, "time_s": index / 30, "timestamp_us": 1000000 + index * 33333,

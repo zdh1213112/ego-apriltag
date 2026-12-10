@@ -37,6 +37,15 @@ class PreviewTrack:
     trail: ReferenceTrail | None
     identity: int | None = None
     identity_confirmed: bool = False
+    pose_stream: str = "raw"
+    validated_transforms: dict | None = None
+
+    def frame_transforms(self, index):
+        if self.rows[index].get("layout_variant") == "validated":
+            if self.validated_transforms is None:
+                raise ValueError("A selected pose needs its validated tag layout")
+            return self.validated_transforms
+        return self.transforms
 
 
 @contextmanager
@@ -95,6 +104,19 @@ def draw_recovered_frame(image, camera, row, pose, transforms, size):
     color = (0, 190, 255) if estimated else ((60, 80, 255) if status == "lost" else (80, 240, 120))
     draw_projected_tags(image, camera, status, pose, transforms, size, (180, 220, 180))
     source_names = {"original": "original", "original_unverified": "original / unverified",
+                    "bidirectional_tag_flow": "bidirectional tag flow", "relative_tag_flow": "measured-anchor tag flow",
+                    "exposure_tag_flow": "exposure-verified tag flow",
+                    "blurred_face_multiview": "blurred faces / multiview",
+                    "calibrated_face_multiview": "calibrated multiview check",
+                    "recording_face_multiview": "multiview check",
+                    "bidirectional_face_multiview": "bidirectional faces / cross-checked",
+                    "rigid_face_multiview": "multiview / rigid tag layout",
+                    "anchored_face_multiview": "multiview / visual anchors",
+                    "face_consensus_multiview": "multiview / verified faces",
+                    "multiview_turn_refit": "multiview / turn refit",
+                    "multiview_texture_flow": "multiview / tracked face texture",
+                    "multiview_blur_fit": "multiview / exposure pattern fit",
+                    "window_face_multiview": "five-frame multiview check",
                     "redetected": "re-detected", "pattern_redetected": "pattern re-detected",
                     "flow_recovered": "flow recovered", "patch_flow": "patch flow",
                     "interpolated": "interpolated / no image measurement"}
@@ -122,16 +144,21 @@ def load_preview_track(results, trail_seconds):
     for row in rows:
         row.setdefault("pose_source", "lost" if row["status"] == "lost" else "original")
     with np.load(results / "global_poses.npz") as payload:
-        poses = payload["T_cam0_global_raw"]
+        settings = report.get("settings", {})
+        use_filtered = settings.get("offline_filter") == "centered_quadratic" or settings.get("preview_pose_stream") == "filtered"
+        pose_stream = "filtered" if use_filtered else "raw"
+        poses = payload[f"T_cam0_global_{pose_stream}"]
         timestamps = payload["timestamp_us"]
         if len(rows) != len(poses) or not np.array_equal(timestamps, [int(row["timestamp_us"]) for row in rows]):
             raise ValueError(f"Pose CSV and NPZ timestamps differ in {results}")
         reference = alignment["reference_tag_id"]
         trail = ReferenceTrail(poses, timestamps, payload["status"], reference, trail_seconds) if trail_seconds else None
     max_sync_us = report.get("settings", {}).get("max_sync_us", summary.get("max_sync_us", 1000))
+    validated = {int(k): np.asarray(v) for k, v in alignment.get("validated_T_reference_tag", {}).items()}
     return PreviewTrack(Path(summary["recording"]).resolve(), rows, poses, timestamps, transforms,
                         summary["tagsize_m"], reference, max_sync_us, trail,
-                        alignment.get("identity_tag_id"), alignment.get("identity_confirmed", False))
+                        alignment.get("identity_tag_id"), alignment.get("identity_confirmed", False), pose_stream,
+                        validated or None)
 
 
 def draw_grippers_frame(image, camera, tracks, index):
@@ -144,9 +171,16 @@ def draw_grippers_frame(image, camera, tracks, index):
         status = row["status"]
         if track.trail is not None:
             track.trail.draw(image, camera, index, visual_color=color, show_legend=False)
-        draw_projected_tags(image, camera, status, track.poses[index], track.transforms,
+        draw_projected_tags(image, camera, status, track.poses[index], track.frame_transforms(index),
                             track.tagsize, color, f"{side[0].upper()} ")
         state = {"measured": "TRACKING", "flow_only": "FLOW", "lost": "LOST", "interpolated": "ESTIMATED"}[status]
+        state = {"calibrated_face_multiview": "MULTIVIEW", "recording_face_multiview": "MULTIVIEW",
+                 "bidirectional_face_multiview": "MULTIVIEW",
+                 "rigid_face_multiview": "MULTIVIEW", "anchored_face_multiview": "MULTIVIEW",
+                 "face_consensus_multiview": "MULTIVIEW",
+                 "multiview_turn_refit": "MULTIVIEW", "multiview_texture_flow": "TEXTURE",
+                 "multiview_blur_fit": "BLUR FIT",
+                 "window_face_multiview": "WINDOW"}.get(row["pose_source"], state)
         ids = row["source_tag_ids"].replace(";", ",") or "-"
         identity = "" if track.identity is None else f" ID {track.identity}{'' if track.identity_confirmed else '?'}"
         lines.append((f"{side.upper()}{identity} ref {track.reference} | {state} | IDs {ids}", color))
@@ -182,11 +216,13 @@ def render(results, width=960, trail_seconds=0., output=None, *, dual_grippers=F
             track.trail.export(output / side / "reference_trail.csv")
     settings = {
         "results": str(results.resolve()),
-        "trail_seconds": trail_seconds, "trail_coordinate_frame": "cam_0", "trail_pose": "raw",
+        "trail_seconds": trail_seconds, "trail_coordinate_frame": "cam_0", "trail_pose": (primary.pose_stream if all(
+            track.pose_stream == primary.pose_stream for track in tracks.values()) else "per_gripper"),
         "estimated_trail_color": "orange", "max_sync_us": max_sync_us,
     }
     if dual_grippers:
-        settings["grippers"] = {side: {"reference_tag_id": track.reference, "outline_bgr": GRIPPER_COLORS[side]}
+        settings["grippers"] = {side: {"reference_tag_id": track.reference, "outline_bgr": GRIPPER_COLORS[side],
+                                      "pose_stream": track.pose_stream}
                                  for side, track in tracks.items()}
     else:
         settings.update(reference_tag_id=primary.reference, visual_trail_color="cyan")
@@ -213,7 +249,7 @@ def render(results, width=960, trail_seconds=0., output=None, *, dual_grippers=F
                         if primary.trail is not None:
                             primary.trail.draw(image, cameras[camera_id], index)
                         image = draw_recovered_frame(image, cameras[camera_id], rows[index], primary.poses[index],
-                                                     primary.transforms, primary.tagsize)
+                                                     primary.frame_transforms(index), primary.tagsize)
                     sink.write(image.tobytes())
         finally:
             capture.release()

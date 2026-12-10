@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 
-from ego_grippers import add_gripper_options, add_tagsize_options, parse_gripper_groups, parse_tagsizes
+from ego_grippers import RIGHT_POSITION_IDS, add_gripper_options, add_tagsize_options, parse_gripper_groups, parse_tagsizes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,21 +54,44 @@ def parse_args(argv=None):
     parser.add_argument("--max-sync-us", type=int, default=1000, help="相机间最大匹配时间差，单位微秒")
     parser.add_argument("--alignment-max-translation", type=float, default=.01, help="码间位置一致性门限，单位米")
     parser.add_argument("--alignment-max-rotation", type=float, default=10., help="码间朝向一致性门限，单位度")
-    parser.add_argument("--recovery", choices=("on", "off"), default="on", help="是否执行离线重检和双向光流恢复")
+    parser.add_argument("--recovery", choices=("on", "off"), default="on",
+                        help="开启离线恢复。32 mm、左右 ID 分开的 tag36h11 专属码双爪会自动启用拖影恢复、五帧复核和短缺口插值")
     parser.add_argument("--patch-recovery", action="store_true", help="从缺口附近已解码的标签启动局部图像块跟踪")
     parser.add_argument("--pattern-recovery", action="store_true", help="在鱼眼原图中重新读取 tag36h11 码格，至少两路相机验证")
+    parser.add_argument("--motion-recovery", action="store_true", help="从缺口两端的已解码标签双向跟踪运动，逐相机复核")
+    parser.add_argument("--precision-recovery", action="store_true",
+                        help="启用双向运动恢复，仍丢失时从实测位姿跟踪码面，并逐相机、逐标签复核")
+    parser.add_argument("--exposure-recovery", action="store_true",
+                        help="长曝光时分别验证参考码位置和多码旋转，自动启用精度恢复与原图解码")
+    parser.add_argument("--blur-recovery", action="store_true",
+                        help="在常规恢复后使用多目拖影码面匹配补缺，适用于 tag36h11 且左右 ID 互不重叠")
     interpolation = parser.add_mutually_exclusive_group()
     interpolation.add_argument("--max-gap-frames", type=int, default=3, help="恢复阶段最多插值补多少帧；0 不插值")
     interpolation.add_argument("--no-interpolation", action="store_true", help="等同 --max-gap-frames 0")
     args = parser.parse_args(argv)
     args.grippers = parse_gripper_groups(parser, args)
     args.tagsizes = parse_tagsizes(parser, args)
+    args.refine_trajectory = (args.recovery == "on" and args.shared_gripper_tags and args.family == "tag36h11"
+                              and all(size == .032 for size in args.tagsizes.values())
+                              and set(args.grippers["left"]).isdisjoint(args.grippers["right"]))
+    args.precision_recovery |= args.exposure_recovery
+    args.pattern_recovery |= args.exposure_recovery
+    args.motion_recovery |= args.precision_recovery
+    if args.blur_recovery and (args.recovery == "off" or args.family != "tag36h11" or not args.shared_gripper_tags
+                               or not set(args.grippers["left"]).isdisjoint(args.grippers["right"])):
+        parser.error("--blur-recovery 需要开启恢复，使用 tag36h11 和左右 ID 互不重叠的专属码双爪配置")
+    if args.motion_recovery and (not args.shared_gripper_tags or args.recovery == "off" or
+                                 not set(args.grippers["left"]).isdisjoint(args.grippers["right"])):
+        parser.error("--motion-recovery 需要开启恢复并使用左右 ID 互不重叠的专属码双爪配置")
     if args.patch_recovery and args.recovery == "off":
         parser.error("--patch-recovery 需要 --recovery on")
     if args.pattern_recovery and (args.family != "tag36h11" or args.recovery == "off"):
         parser.error("--pattern-recovery 需要 --family tag36h11 和 --recovery on")
-    if args.shared_gripper_tags and (args.patch_recovery or args.pattern_recovery):
-        parser.error("共用码模式使用双向实体关联；请移除 --patch-recovery 和 --pattern-recovery")
+    if args.shared_gripper_tags and args.patch_recovery:
+        parser.error("专属码双爪模式不支持 --patch-recovery")
+    if (args.shared_gripper_tags and args.pattern_recovery
+            and not set(args.grippers["left"]).isdisjoint(args.grippers["right"])):
+        parser.error("双爪码格恢复要求左右两组 ID 互不重叠")
     if args.device == "cuda":
         from ego_detector import CUDA_FAMILIES
 
@@ -94,6 +117,8 @@ def parse_args(argv=None):
             output_suffix = f"left{left_ref}_{left * 1000:g}mm_right{right_ref}_{right * 1000:g}mm"
         if args.shared_gripper_tags:
             output_suffix += f"_shared{max(args.grippers['left'])}_{max(args.grippers['right'])}"
+            if RIGHT_POSITION_IDS.issubset(args.grippers["right"]):
+                output_suffix += "_right345"
     else:
         if len(args.tag_ids) < 2 or len(set(args.tag_ids)) != len(args.tag_ids) or min(args.tag_ids) < 0:
             parser.error("--tag-ids 需要至少两个不同的非负 ID；单码请使用 track_ego_apriltag.py")
@@ -112,9 +137,16 @@ def parse_args(argv=None):
         + ("_cuda" if args.device == "cuda" else "")
         + ("_patch" if args.patch_recovery else "")
         + ("_pattern" if args.pattern_recovery else "")
+        + ("_motion" if args.motion_recovery else "")
+        + ("_exposure" if args.exposure_recovery else "_precision" if args.precision_recovery else "")
+        + ("_blur" if args.blur_recovery else "")
+        + ("_validated_layout" if args.validated_layout else "")
         + ("_no_filter" if args.no_filter else ""))).resolve()
     if args.output == args.recording or args.output.is_file():
         parser.error("结果目录必须与原始录制目录分开，且不能是文件")
+    if args.refine_trajectory:
+        args.pattern_recovery = args.motion_recovery = args.precision_recovery = True
+        args.exposure_recovery = args.blur_recovery = True
     if (args.recovery == "on" or args.grippers) and not shutil.which("ffmpeg"):
         parser.error("生成预览需要 FFmpeg，请先完成 README 中的安装步骤")
     return args
@@ -135,6 +167,7 @@ def main(argv=None):
         "track_ego_apriltag.py", str(args.recording), "--family", args.family, "--device", args.device,
         *tag_options, *size_options,
         *(["--shared-gripper-tags"] if args.shared_gripper_tags else []),
+        *(["--validated-layout", *args.validated_layout] if args.validated_layout else []),
         "--max-frames", str(args.max_frames), "--flow-max-frames", str(args.flow_max_frames),
         "--cutoff", str(args.cutoff), "--max-reprojection", str(args.max_reprojection),
         "--max-sync-us", str(args.max_sync_us),
@@ -158,6 +191,11 @@ def main(argv=None):
                 *(["--no-filter"] if args.no_filter else []),
                 *(["--patch-recovery"] if args.patch_recovery else []),
                 *(["--pattern-recovery"] if args.pattern_recovery else []),
+                *(["--motion-recovery"] if args.motion_recovery else []),
+                *(["--precision-recovery"] if args.precision_recovery else []),
+                *(["--exposure-recovery"] if args.exposure_recovery else []),
+                *(["--blur-recovery"] if args.blur_recovery else []),
+                *(["--refine-trajectory"] if args.refine_trajectory else []),
                 "--max-sync-us", str(args.max_sync_us),
                 "--max-reprojection", str(args.max_reprojection)]))
     if recovery_enabled or args.grippers:
@@ -208,6 +246,18 @@ def print_result(output, recovery_enabled, show_video=True):
     interpolated = summary["interpolated_frames"] if recovery_enabled else 0
     lost = summary["remaining_lost_frames"] if recovery_enabled else summary["lost_frames"]
     print(f"完成：视觉有效 {visual}/{summary['frames']} 帧，插值 {interpolated} 帧，丢失 {lost} 帧。")
+    movement = summary.get("after_first_measurement")
+    if movement and movement["first_frame"] is not None:
+        print(f"从首次测量帧 {movement['first_frame']} 起，丢失 {movement['lost_frames']} 帧，"
+              f"最长连续缺口 {movement['longest_gap_frames']} 帧。")
+    if summary.get("settings", {}).get("refine_trajectory"):
+        geometry = "匹配的设备微调标定" if summary["window_geometry"] == "matched_profile" else "录像自带标定"
+        texture = summary.get("texture_tracks", {})
+        recovered = len(summary["visual_anchors"]) + sum(not row["orientation_only"] for row in texture.values())
+        rotations = sum(row["orientation_only"] for row in texture.values())
+        print(f"多目复核使用{geometry}，恢复 {recovered} 个图像位姿，"
+              f"复核修正 {rotations} 个单码旋转和 {len(summary.get('turn_refits', {}))} 个跳变，"
+              f"最终插值 {len(summary['interpolation_brackets'])} 帧。")
     if "identity_tag_id" in alignment:
         identity = alignment["identity_tag_id"]
         print(f"专属码 ID {identity} {'已确认' if alignment['identity_confirmed'] else '未确认'}。")
