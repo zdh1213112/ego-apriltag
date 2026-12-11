@@ -5,8 +5,8 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ego_blurred_faces import BlurredFaces, stereo_seed, visible_face
-from ego_pattern_recovery import NATIVE_ORDER
+from ego_blurred_faces import BlurredFaces, fit_corners, stereo_seed, visible_face
+from ego_pattern_recovery import NATIVE_ORDER, PatternDecoder, collect_patterns
 from track_ego_apriltag import (
     STREAMS, matched_frame_indices, object_points, project_pose, read_matched_frames,
 )
@@ -17,6 +17,78 @@ def face_points(alignment, size, validated=False):
     offsets = {int(tag): np.asarray(value) for tag, value in alignment[key].items()}
     points = {tag: object_points(size) @ T[:3,:3].T + T[:3,3] for tag,T in offsets.items()}
     return offsets, points
+
+
+def reread_short_gaps(rows, guides, context, recording, layout, size, family, all_ids, sync_us, max_error):
+    """Fit original-pixel rereads and cross-check two disjoint stereo estimates."""
+    if not guides:
+        return {}
+    metadata, cameras, times = context
+    offsets, points = face_points(layout, size, validated=True)
+    decoder = PatternDecoder(family, sorted(all_ids))
+    hits = {i: [] for i in guides}
+    for name, camera in cameras.items():
+        capture = cv2.VideoCapture(str(recording / metadata["files"]["video_" + STREAMS[name]]))
+        try:
+            collect_patterns(capture, camera, times[name], rows, guides, decoder, points, sync_us, hits)
+        finally:
+            capture.release()
+
+    accepted = {}
+    for i, observations in hits.items():
+        observations = [o for o in observations if o["tag_id"] in points and o["hamming"] <= 1
+                        and o["correlation"] >= .80]
+        pose, audit = verify_stereo_reread(observations, cameras, offsets, points,
+                                         layout["reference_tag_id"], size, max_error)
+        if pose is None:
+            continue
+        prior = guides[i][0]
+        shift = np.linalg.norm(pose[:3, 3] - prior[:3, 3])
+        angle = Rotation.from_matrix(prior[:3, :3].T @ pose[:3, :3]).magnitude()
+        if shift <= .004 and angle <= np.deg2rad(4):
+            accepted[i] = pose, dict(audit, guide_shift_mm=float(shift*1000), guide_angle_deg=float(np.rad2deg(angle)))
+    return accepted
+
+
+def verify_stereo_reread(observations, cameras, offsets, points, reference, size, max_error):
+    names = sorted(cameras)
+    reference_views = {o["camera"] for o in observations if o["tag_id"] == reference and o["hamming"] == 0}
+    tags = {o["tag_id"] for o in observations}
+    if (len(names) != 4 or reference_views != set(names) or len(tags) < 2
+            or len({(o["camera"], o["tag_id"]) for o in observations}) != len(observations)):
+        return None, None
+
+    def fit(group):
+        seed = stereo_seed(group, cameras, offsets, size)
+        return fit_corners(group, cameras, points, seed) if seed is not None else None
+
+    joint = fit(observations)
+    if joint is None or max(joint[1]) > min(1.5, max_error):
+        return None, None
+    pose, errors = joint
+    for name in names[1:]:
+        pair = {names[0], name}
+        groups = [[o for o in observations if (o["camera"] in pair) == keep] for keep in (True, False)]
+        if any(len({o["tag_id"] for o in group}) < 2 for group in groups):
+            continue
+        fits = [fit(group) for group in groups]
+        if any(f is None or max(f[1]) > min(1.5, max_error) for f in fits):
+            continue
+        A, B = (f[0] for f in fits)
+        split_mm = float(np.linalg.norm(A[:3, 3] - B[:3, 3]) * 1000)
+        split_deg = float(np.rad2deg(Rotation.from_matrix(A[:3, :3].T @ B[:3, :3]).magnitude()))
+        if split_mm > 3. or split_deg > 3.:
+            continue
+        held_out = []
+        for estimate, other in zip((A, B), reversed(groups)):
+            for hit in other:
+                pixel = project_pose(cameras[hit["camera"]], estimate[:3, :3], estimate[:3, 3], points[hit["tag_id"]])
+                held_out.append(np.sqrt(np.mean((pixel - hit["corners"])**2)))
+        if max(held_out) <= min(1.5, max_error):
+            return pose, dict(n_views=4, source_tag_ids=sorted(tags), source_rms=float(np.sqrt(np.mean(errors**2))),
+                              stereo_pairs=[sorted(pair), sorted(set(names) - pair)],
+                              stereo_shift_mm=split_mm, stereo_angle_deg=split_deg, held_out_px=float(max(held_out)))
+    return None, None
 
 
 def matching_decodes(tag, index, timestamp, tracking, cameras, sync_us, observations):

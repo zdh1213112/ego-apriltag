@@ -403,9 +403,12 @@ def main(argv=None):
             args.max_sync_us, args.max_reprojection, excluded)
     if args.refine_trajectory:
         from refine_ego_trajectory import refine_recovered_rows
+        retry = set(contradicted).union(selection.get("monocular_rejected_frames", ()))
+        retry.difference_update(ambiguous_frames, rejected_indices)
         refinement = refine_recovered_rows(completed, args.results, summary, alignment, (metadata, cameras, timestamps),
                                            all_ids, excluded, max_frames=args.max_gap_frames, sync_us=args.max_sync_us,
-                                           max_error=args.max_reprojection, no_filter=args.no_filter)
+                                           max_error=args.max_reprojection, no_filter=args.no_filter,
+                                           retry_rejected=retry)
     export_global_results(output, completed, alignment, list(tag_results))
     plot_tag_results(output, tag_results, completed, alignment["reference_tag_id"])
     with (output / "global_poses.csv").open() as stream:

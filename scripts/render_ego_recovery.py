@@ -117,6 +117,7 @@ def draw_recovered_frame(image, camera, row, pose, transforms, size):
                     "multiview_texture_flow": "multiview / tracked face texture",
                     "multiview_blur_fit": "multiview / exposure pattern fit",
                     "window_face_multiview": "five-frame multiview check",
+                    "short_gap_stereo_reread": "multiview / tag reread",
                     "redetected": "re-detected", "pattern_redetected": "pattern re-detected",
                     "flow_recovered": "flow recovered", "patch_flow": "patch flow",
                     "interpolated": "interpolated / no image measurement"}
@@ -180,7 +181,8 @@ def draw_grippers_frame(image, camera, tracks, index):
                  "face_consensus_multiview": "MULTIVIEW",
                  "multiview_turn_refit": "MULTIVIEW", "multiview_texture_flow": "TEXTURE",
                  "multiview_blur_fit": "BLUR FIT",
-                 "window_face_multiview": "WINDOW"}.get(row["pose_source"], state)
+                 "window_face_multiview": "WINDOW",
+                 "short_gap_stereo_reread": "MULTIVIEW"}.get(row["pose_source"], state)
         ids = row["source_tag_ids"].replace(";", ",") or "-"
         identity = "" if track.identity is None else f" ID {track.identity}{'' if track.identity_confirmed else '?'}"
         lines.append((f"{side.upper()}{identity} ref {track.reference} | {state} | IDs {ids}", color))

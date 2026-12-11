@@ -211,8 +211,84 @@ def apply_bracketed_depth(rows, data, cameras, tracking_dir, layout, size, sync_
     return {i: info for i, (_, info) in updates.items()}
 
 
+def rejected_gap_guides(data, t, retry, excluded):
+    """Build search guides only from nearby multiview anchors on both sides."""
+    guides = {}
+    status = data["status"]
+    raw, filtered = (data["T_cam0_global_" + stream] for stream in ("raw", "filtered"))
+    views = data["n_views"]
+    multiview = np.isin(status, VISUAL) & (views >= 2)
+    lost = np.flatnonzero(status == "lost")
+    limit = 3
+    for gap in np.split(lost, np.flatnonzero(np.diff(lost) > 1) + 1):
+        if not len(gap) or len(gap) > limit or retry.isdisjoint(gap) or not excluded.isdisjoint(gap):
+            continue
+        a, b = int(gap[0])-1, int(gap[-1])+1
+        if a < 1 or b >= len(t)-1:
+            continue
+        # A directly adjacent single-camera flip may be hiding the real anchor.
+        weak = [i for i in (a, b) if status[i] in VISUAL and views[i] == 1]
+        left, right = a-(a in weak), b+(b in weak)
+        if (left < 1 or right >= len(t)-1 or right-left-1 > limit or t[right]-t[left] > .15
+                or not multiview[[left-1, left, right, right+1]].all()
+                or not excluded.isdisjoint(range(left, right+1))):
+            continue
+        start, stop = max(0, left-3), min(len(t), right+4)
+        local = slice(start, stop)
+        context_status = status[local].copy()
+        context_status[np.asarray(weak, dtype=int)-start] = "lost"
+        first = bridge_gaps(t[local], context_status, raw[local], limit)
+        second = bridge_gaps(t[local], context_status, filtered[local], limit)
+        window = range(left+1, right)
+        if not all(i-start in first and i-start in second for i in window):
+            continue
+        # Keep existing observations unless both pose streams show a large rotation conflict.
+        if any(any(Rotation.from_matrix(P[i, :3, :3].T @ predictions[i-start][0][:3, :3]).magnitude()
+                   <= np.deg2rad(30) for P, predictions in ((raw, first), (filtered, second))) for i in weak):
+            continue
+        for i in window:
+            if i in retry or i in weak:
+                guides[i] = (second[i-start][0], left, right)
+    return guides
+
+
+def retry_rejected_gaps(rows, data, t, tracking, layout, context, all_ids, retry, excluded, max_frames):
+    from ego_bracket_images import image_bridges, reread_short_gaps
+
+    guides = rejected_gap_guides(data, t, retry, excluded - retry)
+    if not guides:
+        return {}, {}
+    recording = Path(tracking["recording"])
+    visual = reread_short_gaps(rows, {i: [guide[0]] for i, guide in guides.items()}, context, recording, layout,
+                               tracking["tagsize_m"], tracking["family"], all_ids, tracking["max_sync_us"],
+                               tracking["max_reprojection"])
+    for i, (pose, audit) in visual.items():
+        tags = audit["source_tag_ids"]
+        audit["guide_frames"] = list(guides[i][1:])
+        audit["replaced_single_view"] = rows[i]["status"] != "lost"
+        rows[i].update(status="flow_only", pose_source="short_gap_stereo_reread", source_tag_ids=tags,
+                       n_valid_tags=len(tags), n_views=audit["n_views"], source_rms=audit["source_rms"],
+                       R=pose[:3, :3], t=pose[:3, 3], filtered_R=pose[:3, :3], filtered_t=pose[:3, 3])
+
+    # An estimate may fill a rejected measurement only when the current images
+    # corroborate it. A measured endpoint is never replaced by interpolation.
+    pending = {i for i, (_, left, right) in guides.items() if i not in visual and i in retry
+               and np.all(data["status"][left+1:right] == "lost")}
+    if not pending or not max_frames:
+        return visual, {}
+    checked, evidence = image_bridges(data, t, max_frames, set(range(len(t))) - pending,
+                                      tracking, recording, context, layout, tracking["tagsize_m"], all_ids)
+    accepted = {}
+    for i, (pose, a, b) in checked.items():
+        guide, left, right = guides[i]
+        if ((a, b) == (left, right) and np.linalg.norm(pose[:3, 3]-guide[:3, 3]) <= .002
+                and Rotation.from_matrix(pose[:3, :3].T @ guide[:3, :3]).magnitude() <= np.deg2rad(2)):
+            accepted[i] = (pose, a, b), evidence[i]
+    return visual, accepted
+
+
 def refine_recovered_rows(rows, tracking_dir, tracking, layout, context, all_ids, excluded, *,
-                          max_frames, sync_us, max_error, no_filter):
+                          max_frames, sync_us, max_error, no_filter, retry_rejected=()):
     """Finish the normal recovery in memory before exporting plots, tracks and counters."""
     from ego_bracket_images import face_points, refine_monocular_depth
     from ego_window_recovery import matching_profile, recover_windows
@@ -271,6 +347,19 @@ def refine_recovered_rows(rows, tracking_dir, tracking, layout, context, all_ids
     if not no_filter:
         audit["bracketed_monocular_depth"] = apply_bracketed_depth(
             rows, data, cameras, tracking_dir, layout, tracking["tagsize_m"], sync_us, max_error, excluded)
+    retry = {i for i in retry_rejected if i >= first and rows[i]["status"] == "lost"}
+    if retry:
+        data["status"] = np.array([row["status"] for row in rows])
+        data["n_views"] = np.array([row["n_views"] for row in rows])
+        reread, checked = retry_rejected_gaps(
+            rows, data, t, limits, layout, context, all_ids, retry, excluded, max_frames)
+        audit["short_gap_stereo_rereads"] = {i: info for i, (_, info) in reread.items()}
+        for i, ((pose, a, b), evidence) in checked.items():
+            rows[i].update(status="interpolated", pose_source="image_checked_interpolation",
+                           source_tag_ids=[], n_valid_tags=0, n_views=0, source_rms=np.nan,
+                           R=pose[:3, :3], t=pose[:3, 3], filtered_R=pose[:3, :3], filtered_t=pose[:3, 3])
+            audit["interpolation_brackets"][i] = [a, b]
+            audit["image_checks"][i] = evidence
     return audit
 
 
