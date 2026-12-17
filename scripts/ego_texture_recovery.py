@@ -9,7 +9,7 @@ from ego_pattern_recovery import NATIVE_ORDER
 from track_ego_apriltag import project_pose
 
 
-def track_face(images, camera, points, poses):
+def track_face(images, camera, points, poses, *, adaptive=False):
     """Intersect feature rays with the starting face and verify them at the opposite anchor."""
     start, end = poses
     quad = project_pose(camera, start[:3, :3], start[:3, 3], points) - .5
@@ -21,6 +21,12 @@ def track_face(images, camera, points, poses):
     high = np.minimum(np.ceil(np.maximum(quad.max(0), finish.max(0)) + margin).astype(int), images[0].shape[::-1])
     x, y = low
     crops = [im[y:high[1], x:high[0]] for im in images]
+    width = 15
+    if adaptive:
+        travel = np.linalg.norm(finish.mean(0) - quad.mean(0)) / (len(images) - 1)
+        width = int(np.clip(.65 * travel + 11, 15, 35)) | 1
+        crops = [cv2.normalize(cv2.GaussianBlur(im, (3, 3), .6), None, 20, 235, cv2.NORM_MINMAX)
+                 for im in crops]
     mask = np.zeros(crops[0].shape, np.uint8)
     # Inside the tag only. Exterior edges can follow the hand or the background.
     poly = (quad - quad.mean(0)) * .93 + quad.mean(0) - low
@@ -36,7 +42,7 @@ def track_face(images, camera, points, poses):
     expected = project_pose(camera, end[:3,:3], end[:3,3], xyz)
     coords = [p[:, 0] + low + .5]
     good = distance > 0
-    opt = dict(winSize=(15, 15), maxLevel=3, criteria=(3, 25, .02))
+    opt = dict(winSize=(width, width), maxLevel=3, criteria=(3, 25, .02))
     velocity = np.float32((finish.mean(0)-quad.mean(0))/(len(images)-1))
     for prev, curr in zip(crops, crops[1:]):
         dst, ok, _ = cv2.calcOpticalFlowPyrLK(prev, curr, p, np.float32(p + velocity),
@@ -138,7 +144,7 @@ def candidate_windows(rows, data, excluded):
             yield int(start), int(end), targets
 
 
-def recover_texture(rows, data, context, tracking, tracking_dir, layout, excluded, sync_us, max_error, all_ids):
+def recover_texture(rows, data, context, tracking, tracking_dir, layout, excluded, sync_us, max_error, all_ids, *, adaptive=False, expanded=False):
     from pathlib import Path
     from ego_blurred_faces import native_seeds
     from ego_bracket_images import face_points
@@ -146,6 +152,20 @@ def recover_texture(rows, data, context, tracking, tracking_dir, layout, exclude
     from track_ego_apriltag import STREAMS, matched_frame_indices, read_matched_frames
 
     windows = list(candidate_windows(rows, data, excluded))
+    if adaptive:
+        # Never track across an interpolated pose or mix a gap with a possible flip.
+        selected_windows = []
+        for a, b, targets in windows:
+            states = data["status"][a+1:b]
+            if np.all(states == "lost"):
+                selected_windows.append((a, b, targets))
+            elif b-a <= 4 and np.isin(states, ("measured", "flow_only")).all():
+                poses = data["T_cam0_global_filtered"]
+                times = data["timestamp_us"]
+                flips = [i for i in targets if pose_difference(poses[i], predict_pose(poses, times, a, b, i))[1] >= 10.]
+                if flips:
+                    selected_windows.append((a, b, flips))
+        windows = selected_windows
     if not windows:
         return {}
     metadata, cameras, clock = context
@@ -179,7 +199,8 @@ def recover_texture(rows, data, context, tracking, tracking_dir, layout, exclude
                         tags = [int(t) for t in tags.split(";") if t]
                     points = geometry[rows[start].get("layout_variant") == "validated"]
                     for tag in tags:
-                        trace = track_face(images[::step], cameras[name], points[tag], (poses[start], poses[end]))
+                        trace = track_face(images[::step], cameras[name], points[tag], (poses[start], poses[end]),
+                                           adaptive=adaptive)
                         if trace is None:
                             continue
                         xyz, xy = trace
@@ -195,36 +216,63 @@ def recover_texture(rows, data, context, tracking, tracking_dir, layout, exclude
                 continue
             pose, details = solved
             existing = data["status"][i] in ("measured", "flow_only")
+            if adaptive:
+                if details["n_views"] < 4 or len(details["source_tag_ids"]) < 3:
+                    continue
+                # Check independent camera, tag and time-direction fits before accepting a retry.
+                if existing or not expanded:
+                    if details["source_rms"] > .75 or any(
+                            np.any(np.asarray(check) > [1.5, 1.5, 1.5])
+                            for check in details["holdouts_mm_deg_px"].values()):
+                        continue
+                if existing and pose_difference(pose, predict_pose(poses, stamps, a, b, i))[1] > 3.:
+                    continue
+                details["adaptive_flow"] = True
+                details["corrected_existing"] = bool(existing)
             variants = [rows[i].get("layout_variant") == "validated"] if existing else [
                 rows[a].get("layout_variant") == "validated", rows[b].get("layout_variant") == "validated"]
             models = [geometry[v] for v in set(variants)]
+            # Retain a previously refined translation unless three independent decodes
+            # also confirm the full texture pose within the normal depth tolerance.
+            refit_position = (adaptive and existing and len({n for n, _, _ in native[i]}) >= 3
+                              and pose_difference(poses[i], pose)[0] <= 3.)
             outputs = {}
             for stream in ("raw", "filtered"):
                 candidate = pose.copy()
                 if existing:
                     old = data["T_cam0_global_" + stream][i]
-                    if pose_difference(old, pose)[1] < 3:
+                    if pose_difference(old, pose)[1] < (10. if adaptive else 3.):
                         break
-                    candidate[:3, 3] = old[:3, 3]
+                    if adaptive and stream == "raw":
+                        # Preserve the original measurement for audit.
+                        outputs[stream] = old.copy()
+                        continue
+                    if not refit_position:
+                        candidate[:3, 3] = old[:3, 3]
                     # Require both independently tracked directions to support the angular correction.
                     for direction in (0, 1):
                         group = [h for h in hits[i] if h[2] == direction]
                         before, after = [np.sqrt(np.mean(features_error(group, cameras, p)**2))
                                          for p in (old, candidate)]
-                        if before - after < .35 or after > min(1.3, max_error):
+                        if adaptive:
+                            if before - after < 3. or after > min(1.8, max_error):
+                                break
+                        elif before - after < .35 or after > min(1.3, max_error):
                             break
                     else:
                         outputs[stream] = candidate
                 else:
                     outputs[stream] = candidate
                 if any(tag not in points or np.sqrt(np.mean(np.sum((project_pose(cameras[name], candidate[:3,:3],
-                       candidate[:3,3], points[tag]) - corners)**2, axis=1))) > min(2.5, max_error)
+                       candidate[:3,3], points[tag]) - corners)**2, axis=1))) > min(1.5 if refit_position else 2.5, max_error)
                        for name, tag, corners in native[i] for points in models):
                     break
             else:
                 if len(outputs) == 2:
-                    accepted[i] = (outputs, dict(details, guide_frames=[a, b], orientation_only=bool(existing),
+                    accepted[i] = (outputs, dict(details, guide_frames=[a, b], orientation_only=bool(existing and not refit_position),
                                                   previous_source=rows[i].get("pose_source")))
+    if adaptive:
+        return accepted
     # Search the unresolved exposures directly for blurred printed patterns. A single
     # tracked face may initialize the search, but cannot validate the resulting pose.
     from ego_photometric_pose import ExposurePatterns, crop_faces, photometric_pose

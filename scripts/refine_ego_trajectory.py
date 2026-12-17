@@ -166,10 +166,12 @@ def apply_turn_refits(rows, data, context, tracking, tracking_dir, layout, all_i
     return {i: info for i, (_, info) in updates.items()}
 
 
-def apply_texture_tracks(rows, data, context, tracking, tracking_dir, layout, excluded, sync_us, max_error, all_ids):
+def apply_texture_tracks(rows, data, context, tracking, tracking_dir, layout, excluded, sync_us, max_error, all_ids,
+                         *, adaptive=False, expanded=False):
     from ego_texture_recovery import recover_texture
 
-    updates = recover_texture(rows, data, context, tracking, tracking_dir, layout, excluded, sync_us, max_error, all_ids)
+    updates = recover_texture(rows, data, context, tracking, tracking_dir, layout, excluded, sync_us, max_error, all_ids,
+                              adaptive=adaptive, expanded=expanded)
     for i, (poses, info) in updates.items():
         tags = info["source_tag_ids"]
         row = rows[i]
@@ -179,7 +181,7 @@ def apply_texture_tracks(rows, data, context, tracking, tracking_dir, layout, ex
             if "validated_layout" in data:
                 data["validated_layout"][i] = True
         row.update(pose_source=info.get("method", "multiview_texture_flow"), n_views=info["n_views"], n_valid_tags=len(tags))
-        if not info["orientation_only"]:
+        if not info["orientation_only"] and (not adaptive or row["status"] not in VISUAL):
             row["status"] = data["status"][i] = "flow_only"
         if "raw_q_w" in row:
             row.update(source_tag_ids=";".join(map(str, tags)), source_rms_px=rms)
@@ -288,7 +290,7 @@ def retry_rejected_gaps(rows, data, t, tracking, layout, context, all_ids, retry
 
 
 def refine_recovered_rows(rows, tracking_dir, tracking, layout, context, all_ids, excluded, *,
-                          max_frames, sync_us, max_error, no_filter, retry_rejected=()):
+                          max_frames, sync_us, max_error, no_filter, retry_rejected=(), adaptive_flow=False):
     """Finish the normal recovery in memory before exporting plots, tracks and counters."""
     from ego_bracket_images import face_points, refine_monocular_depth
     from ego_window_recovery import matching_profile, recover_windows
@@ -360,6 +362,22 @@ def refine_recovered_rows(rows, tracking_dir, tracking, layout, context, all_ids
                            R=pose[:3, :3], t=pose[:3, 3], filtered_R=pose[:3, :3], filtered_t=pose[:3, 3])
             audit["interpolation_brackets"][i] = [a, b]
             audit["image_checks"][i] = evidence
+    if not no_filter:
+        from ego_offline_filter import refine_depth_and_rotation, refine_multiview_positions
+        audit["multiview_position_refinements"] = refine_multiview_positions(rows, excluded)
+        audit["depth_rotation_filtered_frames"] = refine_depth_and_rotation(rows, excluded)
+    # Rebuild the final anchor set after all visual and short-gap checks.
+    data["status"] = np.array([row["status"] for row in rows], dtype="U16")
+    for i, row in enumerate(rows):
+        if row["status"] in VISUAL:
+            filtered[i] = matrix(row["filtered_R"], row["filtered_t"])
+    audit["texture_tracks"].update(apply_texture_tracks(
+        rows, data, context, tracking, tracking_dir, layout, excluded, sync_us, max_error, all_ids,
+        adaptive=True, expanded=adaptive_flow))
+    if not no_filter:
+        from ego_visual_inertial import refine_visual_inertial
+        audit["joint_refinement"] = refine_visual_inertial(
+            rows, tracking_dir, context, tracking, layout, profile, excluded, sync_us, max_error)
     return audit
 
 

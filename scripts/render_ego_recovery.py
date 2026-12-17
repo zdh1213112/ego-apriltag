@@ -180,7 +180,7 @@ def draw_grippers_frame(image, camera, tracks, index):
                  "rigid_face_multiview": "MULTIVIEW", "anchored_face_multiview": "MULTIVIEW",
                  "face_consensus_multiview": "MULTIVIEW",
                  "multiview_turn_refit": "MULTIVIEW", "multiview_texture_flow": "TEXTURE",
-                 "multiview_blur_fit": "BLUR FIT",
+                 "multiview_blur_fit": "BLUR FIT", "direct_window": "DIRECT",
                  "window_face_multiview": "WINDOW",
                  "short_gap_stereo_reread": "MULTIVIEW"}.get(row["pose_source"], state)
         ids = row["source_tag_ids"].replace(";", ",") or "-"

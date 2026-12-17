@@ -29,20 +29,37 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual([Path(c[1]).name for c in calls], ["track_ego_apriltag.py", "recover_ego_apriltag.py",
                                                                "recover_ego_apriltag.py", "render_ego_recovery.py"])
             for cmd in calls[1:3]:
-                self.assertTrue({"--blur-recovery", "--exposure-recovery", "--refine-trajectory"} <= set(cmd))
+                self.assertTrue({"--blur-recovery", "--exposure-recovery", "--refine-trajectory",
+                                 "--direct-window"} <= set(cmd))
                 self.assertEqual(cmd[cmd.index("--max-gap-frames")+1], "3")
             self.assertIn("--dual-grippers", calls[-1])
-            self.assertFalse(parse_args([*args, "--recovery", "off"]).refine_trajectory)
+            settings = Path(directory) / "out" / "run_settings.json"
+            self.assertTrue(json.loads(settings.read_text())["direct_window"])
+            with patch("run_ego_apriltag.subprocess.run") as direct, patch("run_ego_apriltag.print_result"), redirect_stdout(io.StringIO()):
+                main([*args, "--no-direct-window"])
+            for call in direct.call_args_list[1:3]:
+                self.assertNotIn("--direct-window", call.args[0])
+                self.assertIn("--refine-trajectory", call.args[0])
+            self.assertFalse(json.loads(settings.read_text())["direct_window"])
+            auto = args[:-2]
+            self.assertEqual(parse_args(auto).output.name, "test_32mm_left2_right3_shared7_8_right345")
+            self.assertTrue(parse_args([*auto, "--direct-window"]).direct_window)
+            self.assertTrue(parse_args([*auto, "--no-direct-window"]).output.name.endswith("_no_direct"))
             visual_only = parse_args([*args, "--no-interpolation"])
             self.assertTrue(visual_only.refine_trajectory)
+            self.assertTrue(visual_only.direct_window)
             self.assertEqual(visual_only.max_gap_frames, 0)
             other_size = args.copy()
             other_size[other_size.index("--tagsize")+1] = ".030"
-            self.assertFalse(parse_args(other_size).refine_trajectory)
             legacy = args.copy()
             legacy[legacy.index("--right-tag-ids")+1:legacy.index("--right-tag-ids")+5] = ["0","1","2","8"]
             legacy[legacy.index("--right-reference")+1] = "0"
-            self.assertFalse(parse_args(legacy).refine_trajectory)
+            for unsupported in (legacy, other_size, [*args, "--recovery", "off"]):
+                parsed = parse_args(unsupported)
+                self.assertFalse(parsed.refine_trajectory)
+                self.assertFalse(parsed.direct_window)
+                with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                    parse_args([*unsupported, "--direct-window"])
 
     def test_dual_grippers_share_detection_and_recover_separately(self):
         with TemporaryDirectory() as temporary:

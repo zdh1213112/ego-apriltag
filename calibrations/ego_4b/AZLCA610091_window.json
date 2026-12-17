@@ -3,6 +3,7 @@
   "serial": "AZLCA610091",
   "camera_signature": "dc30118600158328d33fd13a0460348f4733165cfb86b1a0ed6d7526501cbd58",
   "training": "200116 frames 0-1549, visual speed <35 pixels/s; camera 0 fixed",
+  "exposure_offset_ms": -9.982093913937629,
   "parameters": [
     0.0013350139664453533,
     0.000793185601171551,

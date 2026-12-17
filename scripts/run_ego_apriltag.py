@@ -65,6 +65,10 @@ def parse_args(argv=None):
                         help="长曝光时分别验证参考码位置和多码旋转，自动启用精度恢复与原图解码")
     parser.add_argument("--blur-recovery", action="store_true",
                         help="在常规恢复后使用多目拖影码面匹配补缺，适用于 tag36h11 且左右 ID 互不重叠")
+    parser.add_argument("--direct-window", action=argparse.BooleanOptionalAction,
+                        help="仅对残留断轨联合拟合四目码面、曝光拖影和多帧运动。32 mm、左右 ID 分开的 tag36h11 专属码双爪开启恢复时默认启用")
+    parser.add_argument("--adaptive-flow", action="store_true",
+                        help="实验选项，对仍缺失的位姿使用更宽松的四目光流复核阈值")
     interpolation = parser.add_mutually_exclusive_group()
     interpolation.add_argument("--max-gap-frames", type=int, default=3, help="恢复阶段最多插值补多少帧；0 不插值")
     interpolation.add_argument("--no-interpolation", action="store_true", help="等同 --max-gap-frames 0")
@@ -74,6 +78,16 @@ def parse_args(argv=None):
     args.refine_trajectory = (args.recovery == "on" and args.shared_gripper_tags and args.family == "tag36h11"
                               and all(size == .032 for size in args.tagsizes.values())
                               and set(args.grippers["left"]).isdisjoint(args.grippers["right"]))
+    if args.direct_window and not args.refine_trajectory:
+        parser.error("--direct-window 需要 32 mm、左右 ID 不重叠的 tag36h11 专属码双爪并开启恢复")
+    # Keep the documented output path stable and separate explicit comparison runs.
+    direct_suffix = ""
+    if args.direct_window is None:
+        args.direct_window = args.refine_trajectory
+    elif args.refine_trajectory:
+        direct_suffix = "_direct" if args.direct_window else "_no_direct"
+    if args.adaptive_flow and not args.refine_trajectory:
+        parser.error("--adaptive-flow 需要 32 mm 双爪 tag36h11 默认恢复流程")
     args.precision_recovery |= args.exposure_recovery
     args.pattern_recovery |= args.exposure_recovery
     args.motion_recovery |= args.precision_recovery
@@ -135,6 +149,8 @@ def parse_args(argv=None):
     args.output = (args.output or ROOT / "outputs" / (
         f"{recording_name}_{output_suffix}"
         + ("_cuda" if args.device == "cuda" else "")
+        + ("_adaptive" if args.adaptive_flow else "")
+        + direct_suffix
         + ("_patch" if args.patch_recovery else "")
         + ("_pattern" if args.pattern_recovery else "")
         + ("_motion" if args.motion_recovery else "")
@@ -195,6 +211,8 @@ def main(argv=None):
                 *(["--precision-recovery"] if args.precision_recovery else []),
                 *(["--exposure-recovery"] if args.exposure_recovery else []),
                 *(["--blur-recovery"] if args.blur_recovery else []),
+                *(["--adaptive-flow"] if args.adaptive_flow else []),
+                *(["--direct-window"] if args.direct_window else []),
                 *(["--refine-trajectory"] if args.refine_trajectory else []),
                 "--max-sync-us", str(args.max_sync_us),
                 "--max-reprojection", str(args.max_reprojection)]))
@@ -253,11 +271,13 @@ def print_result(output, recovery_enabled, show_video=True):
     if summary.get("settings", {}).get("refine_trajectory"):
         geometry = "匹配的设备微调标定" if summary["window_geometry"] == "matched_profile" else "录像自带标定"
         texture = summary.get("texture_tracks", {})
-        recovered = len(summary["visual_anchors"]) + sum(not row["orientation_only"] for row in texture.values())
-        rotations = sum(row["orientation_only"] for row in texture.values())
+        rotations = sum(row["orientation_only"] or row.get("corrected_existing", False) for row in texture.values())
+        recovered = len(summary["visual_anchors"]) + len(texture) - rotations
         print(f"多目复核使用{geometry}，恢复 {recovered} 个图像位姿，"
               f"复核修正 {rotations} 个单码旋转和 {len(summary.get('turn_refits', {}))} 个跳变，"
               f"最终插值 {len(summary['interpolation_brackets'])} 帧。")
+    if "direct_windows" in summary:
+        print(f"曝光窗口直接法额外恢复 {len(summary['direct_windows'])} 个图像位姿。")
     if "identity_tag_id" in alignment:
         identity = alignment["identity_tag_id"]
         print(f"专属码 ID {identity} {'已确认' if alignment['identity_confirmed'] else '未确认'}。")

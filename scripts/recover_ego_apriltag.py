@@ -205,7 +205,14 @@ def main(argv=None):
                         help="Verify missing gripper poses in five-frame windows and check bounded interpolation")
     parser.add_argument("--precision-recovery", action="store_true", help="Try calibrated face tracks after motion recovery")
     parser.add_argument("--max-sync-us", type=int, default=1000, help="Maximum camera offset for recovery")
+    parser.add_argument("--direct-window", action="store_true", help="Joint photometric recovery of residual gaps")
+    parser.add_argument("--adaptive-flow", action="store_true",
+                        help="实验选项，对仍缺失的位姿使用更宽松的四目光流复核阈值")
     args = parser.parse_args(argv)
+    if args.direct_window and not args.refine_trajectory:
+        parser.error("--direct-window requires --refine-trajectory")
+    if args.adaptive_flow and not args.refine_trajectory:
+        parser.error("--adaptive-flow requires --refine-trajectory")
     if args.refine_trajectory:
         cv2.setNumThreads(1)
     args.blur_recovery |= args.refine_trajectory
@@ -224,6 +231,8 @@ def main(argv=None):
         suffix = "_exposure_recovered"
     if args.blur_recovery:
         suffix += "_blur"
+    if args.direct_window:
+        suffix += "_direct"
     output = args.output or args.results.with_name(args.results.name + suffix)
     if output.resolve() == args.results.resolve():
         parser.error("output must differ from the original results directory")
@@ -231,6 +240,8 @@ def main(argv=None):
     summary = json.loads((args.results / "summary.json").read_text())
     alignment = json.loads((args.results / "tag_alignment.json").read_text())
     shared_mode = bool(alignment.get("shared_tag_ids"))
+    if args.direct_window and summary["tagsize_m"] != .032:
+        parser.error("--direct-window requires 32 mm tags")
     if shared_mode and args.patch_recovery:
         parser.error("Shared-tag grippers require joint association instead of independent patch recovery")
     if args.blur_recovery and (summary["family"] != "tag36h11" or not shared_mode
@@ -408,7 +419,13 @@ def main(argv=None):
         refinement = refine_recovered_rows(completed, args.results, summary, alignment, (metadata, cameras, timestamps),
                                            all_ids, excluded, max_frames=args.max_gap_frames, sync_us=args.max_sync_us,
                                            max_error=args.max_reprojection, no_filter=args.no_filter,
-                                           retry_rejected=retry)
+                                           retry_rejected=retry, adaptive_flow=args.adaptive_flow)
+        if args.direct_window:
+            from ego_direct_window import recover_direct_windows
+
+            refinement["direct_windows"] = recover_direct_windows(
+                completed, summary, alignment, (metadata, cameras, timestamps), all_ids, excluded,
+                args.max_sync_us, args.max_reprojection)
     export_global_results(output, completed, alignment, list(tag_results))
     plot_tag_results(output, tag_results, completed, alignment["reference_tag_id"])
     with (output / "global_poses.csv").open() as stream:
@@ -452,6 +469,8 @@ def main(argv=None):
     if args.refine_trajectory:
         report.update(refinement)
         report["settings"]["refine_trajectory"] = True
+        report["settings"]["adaptive_flow"] = args.adaptive_flow
+        report["settings"]["direct_window"] = args.direct_window
     if args.blur_recovery:
         from ego_motion_recovery import after_first_measurement
         report["settings"]["blur_recovery"] = True
