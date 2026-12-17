@@ -1,0 +1,35 @@
+name: EGO tracking
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install system Python and EGO dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake build-essential ffmpeg python3-dev python3-pip python3-numpy \
+            python3-opencv python3-scipy python3-yaml python3-matplotlib python3-pil
+          /usr/bin/python3 -m pip install --user mcap mcap-protobuf-support
+      - name: Build the AprilTag Python binding
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF \
+            -DBUILD_PYTHON_WRAPPER=ON -DPython3_EXECUTABLE=/usr/bin/python3
+          cmake --build build --parallel 4
+      - name: Run EGO CPU regression tests
+        run: /usr/bin/python3 -m unittest discover -s test -p 'test_ego_*.py'
