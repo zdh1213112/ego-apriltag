@@ -335,6 +335,18 @@ CUDA 结果目录自动加 `_cuda`，保留之前的 CPU 结果；CPU 目录没�
 
 两侧位姿使用同一组 `cam_0` 时间戳，分别表示左、右参考码在 `cam_0` 下的位姿，平移单位为米。某侧的参考码无法定位或标定时，该侧输出 `lost`，另一侧继续跟踪。如果需要夹爪尖端或机器人 TCP 的位姿，还需要标定它到该侧参考码的固定变换。
 
+## TacCap 2 名义 TCP 轨迹
+
+已完成双爪跟踪时，可用 `scripts/export_ego_tcp.py` 将两侧参考码位姿换算到闭合零位的 `eef_link`。示例假设 `xense-description` 和本仓库在同一父目录下。需单独准备对应版本的模型，确认夹爪版本、左右参考码 ID 和贴码朝向与实物一致。
+
+```bash
+/usr/bin/python3 scripts/export_ego_tcp.py outputs/EP-1796629781880-0003 \
+  --asset ../xense-description/assets/grippers/xense/taccap2/master-v2026.12.10 \
+  --output outputs/EP-1796629781880-0003_tcp
+```
+
+换算使用 `T_cam0_tcp = T_cam0_tag @ inverse(T_base_tag) @ T_base_eef`。输出的 `extrinsics.json` 记录每个码的固定外参和 URDF 校验值。左右 CSV 保存滤波后的 TCP 位姿，平移单位为米，四元数按 x、y、z、w 排列。对应 NPZ 同时保存原始和滤波矩阵。丢失帧保留时间戳和 `lost` 状态，位姿为 NaN。固定 TCP 不跟随手指开合，实际接触点精度需独立测量。
+
 ## 20 mm 录像 185124（tagStandard41h12）
 
 这段录像的四个标签为 ID 0、1、2、3。四路鱼眼图像三角测量得到的检测边长中位数为 20.28 mm，命令采用 20 mm。实物复核时，量图中两个相邻检测角点之间的距离，外侧编码格和纸张白边不计入。[检测边长示意图](tag_family_examples/apriltag/tagStandard41h12/tagsize_id_0000.png)
