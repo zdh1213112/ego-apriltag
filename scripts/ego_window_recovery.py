@@ -115,12 +115,14 @@ def checking_cameras(cameras, profile, serial):
     return relative_cameras(cameras, values)
 
 
-def matching_profile(cameras, serial):
+def matching_profile(cameras, serial, *, layout=False):
     """Select a shipped correction only for its recorded camera rig and optics."""
     if serial:
         directory = Path(__file__).resolve().parents[1] / "calibrations" / "ego_4b"
         signature = camera_signature(cameras)
-        for path in sorted(directory.glob("*_window.json")):
+        # Layout-only profiles have not been qualified for trajectory recovery.
+        paths = sorted(directory.glob("*_layout.json")) if layout else []
+        for path in paths + sorted(directory.glob("*_window.json")):
             profile = json.loads(path.read_text())
             if profile["serial"] == serial and profile["camera_signature"] == signature:
                 return profile

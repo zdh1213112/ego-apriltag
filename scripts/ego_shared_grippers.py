@@ -379,7 +379,7 @@ def recheck_monocular_spikes(resolved, shared_frames, points, alignments, sizes,
     return reports
 
 
-def associate_grippers(candidate_frames, groups, cameras, timestamps, args):
+def associate_grippers(candidate_frames, groups, cameras, timestamps, args, *, serial=None):
     """Calibrate on the private IDs, then associate through the clip in both directions."""
     identities = {side: gripper_identity(side, ids) for side, ids in groups.items()}
     shared = sorted({tag for side, ids in groups.items() for tag in ids if tag != identities[side]})
@@ -392,9 +392,17 @@ def associate_grippers(candidate_frames, groups, cameras, timestamps, args):
                                           side_specific=side_specific)
                   for side, ids in groups.items()}
     reject_overlapping_calibrations(calibrated, args)
+    refinement = {}
     if getattr(args, "validated_layout", None):
         from validate_ego_layout import apply_validated_layouts
         apply_validated_layouts(args, groups, calibrated)
+    elif side_specific and (getattr(args, "refine_layout", False) or
+                            (getattr(args, "family", None) == "tag36h11"
+                             and all(size == .032 for size in args.tagsizes.values()))):
+        from ego_layout_refinement import check_layouts
+
+        refinement = check_layouts(calibrated, groups, candidate_frames, cameras, serial,
+                                   args.tagsizes, args.max_reprojection, getattr(args, "refine_layout", False))
     anchors = {side: result[1] for side, result in calibrated.items()}
     offsets = {side: result[2] for side, result in calibrated.items()}
     points = {}
@@ -427,9 +435,13 @@ def associate_grippers(candidate_frames, groups, cameras, timestamps, args):
             rejected = rechecked[side]["monocular_rejected_frames"]
             rechecked[side]["monocular_rejected_frames"] = [i for i in rejected if i not in accepted]
             rechecked[side].update(joint)
-    return {side: build_results(ids, calibrated[side], resolved[side], ambiguous_frames[side],
-                                timestamps[:count], times, args.cutoff, rechecked[side])
-            for side, ids in groups.items()}
+    results = {}
+    for side, ids in groups.items():
+        results[side] = build_results(ids, calibrated[side], resolved[side], ambiguous_frames[side],
+                                      timestamps[:count], times, args.cutoff, rechecked[side])
+        if side in refinement:
+            results[side][1]["layout_refinement"] = refinement[side]
+    return results
 
 
 def build_results(ids, calibration, fitted, ambiguous_frames, timestamps, times, cutoff, rechecked):

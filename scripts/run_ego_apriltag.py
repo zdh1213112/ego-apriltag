@@ -157,6 +157,7 @@ def parse_args(argv=None):
         + ("_exposure" if args.exposure_recovery else "_precision" if args.precision_recovery else "")
         + ("_blur" if args.blur_recovery else "")
         + ("_validated_layout" if args.validated_layout else "")
+        + ("_refined_layout" if args.refine_layout else "")
         + ("_no_filter" if args.no_filter else ""))).resolve()
     if args.output == args.recording or args.output.is_file():
         parser.error("结果目录必须与原始录制目录分开，且不能是文件")
@@ -183,6 +184,7 @@ def main(argv=None):
         "track_ego_apriltag.py", str(args.recording), "--family", args.family, "--device", args.device,
         *tag_options, *size_options,
         *(["--shared-gripper-tags"] if args.shared_gripper_tags else []),
+        *(["--refine-layout"] if args.refine_layout else []),
         *(["--validated-layout", *args.validated_layout] if args.validated_layout else []),
         "--max-frames", str(args.max_frames), "--flow-max-frames", str(args.flow_max_frames),
         "--cutoff", str(args.cutoff), "--max-reprojection", str(args.max_reprojection),

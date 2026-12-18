@@ -43,6 +43,11 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(json.loads(settings.read_text())["direct_window"])
             auto = args[:-2]
             self.assertEqual(parse_args(auto).output.name, "test_32mm_left2_right3_shared7_8_right345")
+            self.assertNotIn("--refine-layout", calls[0])
+            self.assertTrue(parse_args([*auto, "--refine-layout"]).output.name.endswith("_refined_layout"))
+            with patch("run_ego_apriltag.subprocess.run") as trial, patch("run_ego_apriltag.print_result"), redirect_stdout(io.StringIO()):
+                main([*args, "--refine-layout"])
+            self.assertIn("--refine-layout", trial.call_args_list[0].args[0])
             self.assertTrue(parse_args([*auto, "--direct-window"]).direct_window)
             self.assertTrue(parse_args([*auto, "--no-direct-window"]).output.name.endswith("_no_direct"))
             visual_only = parse_args([*args, "--no-interpolation"])

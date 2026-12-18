@@ -1673,7 +1673,8 @@ def main(argv=None):
         limit = min(len(timestamps["cam_0"]), args.max_frames or len(timestamps["cam_0"]))
         frames = {tag_id: associate_frames(rows, timestamps, args.max_sync_us, limit)
                   for tag_id, rows in candidates.items()}
-        associations = associate_grippers(frames, groups, cameras, timestamps["cam_0"], args)
+        associations = associate_grippers(frames, groups, cameras, timestamps["cam_0"], args,
+                                           serial=metadata.get("device", {}).get("serial_number"))
     for name, ids in groups.items():
         if name:
             print(f"Solving {name} gripper: IDs {', '.join(map(str, ids))}", flush=True)

@@ -51,12 +51,16 @@ def add_gripper_options(parser, tags):
                         help="按专属码确认身份（左奇右偶）；定位码左 0 1 2、右 3 4 5，兼容旧套件右 0 1 2")
     parser.add_argument("--validated-layout", nargs="+", metavar="REPORT",
                         help="实验性重跑，使用 validate_ego_layout.py 为当前录像验收的码间外参")
+    parser.add_argument("--refine-layout", action="store_true",
+                        help="实验性地将通过多视角复核的定位码平移用于跟踪，默认仅报告候选值")
     for side, label in (("left", "左爪"), ("right", "右爪")):
         parser.add_argument(f"--{side}-reference", type=int,
                             help=f"{label}参考码 ID，默认使用该侧列表的第一个 ID")
 
 
 def parse_gripper_groups(parser, args):
+    if args.refine_layout and (not args.shared_gripper_tags or args.validated_layout):
+        parser.error("--refine-layout 需要 --shared-gripper-tags 且不能与 --validated-layout 同用")
     if getattr(args, "validated_layout", None) and not args.shared_gripper_tags:
         parser.error("--validated-layout 需要 --shared-gripper-tags")
     if args.left_tag_ids is None and args.right_tag_ids is None:
@@ -72,6 +76,8 @@ def parse_gripper_groups(parser, args):
         if len(ids) < 2 or len(set(ids)) != len(ids) or min(ids) < 0:
             parser.error("每只夹爪至少需要两个不同的非负 ID")
     overlap = set(groups["left"]).intersection(groups["right"])
+    if overlap and args.refine_layout:
+        parser.error("--refine-layout 需要左右两组 ID 互不重叠")
     if overlap and getattr(args, "validated_layout", None):
         parser.error("--validated-layout 需要左右两组 ID 互不重叠")
     if args.shared_gripper_tags:
